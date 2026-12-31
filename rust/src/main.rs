@@ -1052,10 +1052,18 @@ fn search_body(
     if total == 0 {
         engine.beh().record_zero_hit(q, now);
         if page == 0 && !q.trim().is_empty() {
-            let fb = run_web_fallback(q, limit.min(5));
-            if !fb.is_empty() {
-                final_total = fb.len();
-                hits = fb;
+            // 第 2 层：本机 E5 语义向量召回（127.0.0.1:18090，0 VPS 带宽）
+            let sem = run_semantic_e5(q, limit.min(5));
+            if !sem.is_empty() {
+                final_total = sem.len();
+                hits = sem;
+            } else {
+                // 第 3 层：零命中轻量外网兜底（cn.bing.com，0 VPS 带宽，1h 缓存）
+                let fb = run_web_fallback(q, limit.min(5));
+                if !fb.is_empty() {
+                    final_total = fb.len();
+                    hits = fb;
+                }
             }
         }
     }
@@ -1072,6 +1080,101 @@ fn search_body(
         terms,
         hits,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct SemanticItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    link: String,
+    #[serde(default)]
+    vector_score: f64,
+}
+
+/// 本机 `tgsearch-lite` E5 语义向量兜底（127.0.0.1:18090，仅 8..=64 字符触发，超时 800ms，0 VPS 带宽）。
+fn run_semantic_e5(q: &str, limit: usize) -> Vec<Hit> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let qn = q.trim();
+    let n = qn.chars().count();
+    if !(8..=64).contains(&n) {
+        return Vec::new();
+    }
+    let addr: SocketAddr = "127.0.0.1:18090".parse().unwrap();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return Vec::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let enc: String = qn
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    let req = format!(
+        "GET /search?q={enc} HTTP/1.1\r\nHost: 127.0.0.1:18090\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if stream.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let Some((_, body)) = text.split_once("\r\n\r\n") else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<SemanticItem>>(body) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .filter(|(_, it)| !it.link.is_empty())
+        .map(|(i, it)| Hit {
+            match_kind: "semantic_e5",
+            source: "semantic",
+            channel: "semantic:e5".to_string(),
+            channel_title: "语义召回 · E5".to_string(),
+            channel_username: String::new(),
+            msg_id: (i as i64) + 1,
+            title: if !it.title.is_empty() {
+                it.title
+            } else {
+                it.body.chars().take(60).collect()
+            },
+            body: it.body.chars().take(360).collect(),
+            fname: String::new(),
+            size: None,
+            size_h: String::new(),
+            mime: String::new(),
+            mime_class: String::new(),
+            category: "other".to_string(),
+            kind: "other".to_string(),
+            topic: "other".to_string(),
+            date: None,
+            duration: None,
+            width: None,
+            height: None,
+            tags: vec!["E5语义".to_string()],
+            score: (it.vector_score * 100.0).round() / 100.0,
+            clicks: 0.0,
+            pagerank: 0.0,
+            link: it.link,
+            link_app: String::new(),
+            thumb: None,
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]

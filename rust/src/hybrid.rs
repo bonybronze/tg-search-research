@@ -103,6 +103,7 @@ impl Post {
 #[derive(Default)]
 pub struct Hybrid {
     aliases: HashMap<String, Vec<String>>,
+    pinyin: HashMap<String, Vec<String>>,
     graph: Graph,
     title_pairs: HashMap<String, Option<(String, bool)>>,
     topics: HashMap<String, Vec<i64>>,
@@ -206,6 +207,10 @@ impl Hybrid {
                     .extend(group.iter().cloned());
             }
         }
+        let pinyin: HashMap<String, Vec<String>> = load(&root.join("pinyin_index.json"));
+        if !pinyin.is_empty() {
+            eprintln!("tgsearch: 已加载拼音索引 {} 键", pinyin.len());
+        }
         Self {
             title_pairs,
             topics: catalog.topics,
@@ -213,13 +218,14 @@ impl Hybrid {
             titles,
             graph,
             aliases,
+            pinyin,
             posts,
         }
     }
 
     pub fn status(&self) -> serde_json::Value {
         serde_json::json!({"model": self.graph.model, "e5_keys": self.graph.neighbors.len(),
-            "alias_keys":self.aliases.len(), "public_posts":self.posts.len(),
+            "alias_keys":self.aliases.len(), "pinyin_keys": self.pinyin.len(), "public_posts":self.posts.len(),
             "catalog_subjects": self.subjects.len(), "catalog_title_keys": self.title_pairs.len(), "catalog_topics": self.topics.len(),
             "public_feeds": self.posts.iter().map(|p| &p.username).collect::<HashSet<_>>().len()})
     }
@@ -313,6 +319,49 @@ impl Hybrid {
         if let Some(Some((title, adult))) = self.title_pairs.get(&key) {
             exact_alias_hit = true;
             add(title, "alias", 0.85, None, *adult);
+        }
+        // 全量拼音 → 中文标题展开（仅对纯 ASCII 小写字母 4..=32 触发，支持轻微错字 edit distance <= 1）
+        if !self.pinyin.is_empty()
+            && (4..=32).contains(&key.len())
+            && key.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            if let Some(cn_list) = self.pinyin.get(&key) {
+                exact_alias_hit = true;
+                for cn in cn_list.iter().take(3) {
+                    add(cn, "pinyin", 0.9, None, false);
+                    seeds.push(cn.to_lowercase());
+                    if let Some(group) = self.aliases.get(&normalize(cn)) {
+                        for term in group.iter().take(6) {
+                            add(term, "alias", 0.82, None, false);
+                        }
+                    }
+                }
+            } else if key.len() >= 6 {
+                let q_chars: Vec<char> = key.chars().collect();
+                let mut best: Vec<(usize, &String)> = Vec::new();
+                for pk in self.pinyin.keys() {
+                    if pk.len().abs_diff(key.len()) > 2 {
+                        continue;
+                    }
+                    let d = levenshtein(&q_chars, pk);
+                    if d <= 2 && pk.as_bytes().first() == key.as_bytes().first() {
+                        best.push((d, pk));
+                    } else if d == 1 {
+                        // 首字母误敲（如 naoyouj -> laoyouji）也允许
+                        best.push((d, pk));
+                    }
+                }
+                best.sort_by_key(|(d, pk)| (*d, pk.as_str()));
+                for (_, pk) in best.into_iter().take(2) {
+                    if let Some(cn_list) = self.pinyin.get(pk) {
+                        exact_alias_hit = true;
+                        for cn in cn_list.iter().take(2) {
+                            add(cn, "pinyin_fuzzy", 0.72, None, false);
+                            seeds.push(cn.to_lowercase());
+                        }
+                    }
+                }
+            }
         }
         // 错别字 / 谐音模糊兜底：仅当精确别称和精确标题均未命中时触发，零额外热点开销。
         if !exact_alias_hit && key.chars().count() >= 2 && key.chars().count() <= 20 {
@@ -498,7 +547,8 @@ fn evidence_in(
                 p.kind,
                 match p.kind {
                     "exact" => 30.0,
-                    "alias" => 20.0,
+                    "alias" | "pinyin" => 20.0,
+                    "pinyin_fuzzy" => 15.0,
                     "topic" => 12.0,
                     _ => 10.0 * p.weight,
                 },
