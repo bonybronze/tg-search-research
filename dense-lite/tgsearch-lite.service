@@ -1,0 +1,14 @@
+[Unit]
+Description=Local Rust E5 search (compressed, CPU)
+StartLimitIntervalSec=120
+StartLimitBurst=3
+[Service]
+WorkingDirectory=%h/tgs/dense-lite
+Environment=ORT_DYLIB_PATH=%h/tgs/dense-lite/libonnxruntime.so.1.32.0 TMPDIR=%h/.buildtmp/tmp TOKENIZERS_PARALLELISM=false
+ExecStart=%h/tgs/dense-lite/tg-dense-lite
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=8
+MemoryMax=800M
+[Install]
+WantedBy=default.target

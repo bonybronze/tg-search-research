@@ -1,11 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   channels,
+  dau,
+  hotTrends,
+  KIND_OPTIONS,
   search,
   stats,
   suggest,
+  TOPIC_OPTIONS,
   type ChannelInfo,
+  type DauResp,
   type Hit,
+  type HotTrendsResp,
+  type SortOption,
   type StatsResp,
 } from "./api";
 import { HitCard } from "./HitCard";
@@ -52,12 +59,20 @@ export default function App() {
   const [terms, setTerms] = useState<string[]>([]);
   const [page, setPage] = useState(0);
   const [cat, setCat] = useState("");
+  const [kind, setKind] = useState("");
+  const [topic, setTopic] = useState("");
+  const [sort, setSort] = useState("relevance");
+  const [sortOptions, setSortOptions] = useState<SortOption[]>([]);
+  const [relatedQueries, setRelatedQueries] = useState<string[]>([]);
   const [fileOnly, setFileOnly] = useState(false);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [info, setInfo] = useState<StatsResp | null>(null);
   const [searched, setSearched] = useState(false);
   const [sugs, setSugs] = useState<string[]>(SUGGEST_DEFAULT);
+  const [trends, setTrends] = useState<HotTrendsResp | null>(null);
+  const [activeInd, setActiveInd] = useState<string>("");
+  const [dauInfo, setDauInfo] = useState<DauResp | null>(null);
 
   // 频道目录
   const [chQ, setChQ] = useState("");
@@ -67,7 +82,10 @@ export default function App() {
 
   const abort = useRef<AbortController | null>(null);
   const timer = useRef<number | null>(null);
-  const chTimer = useRef<number | null>(null);
+  const [chPage, setChPage] = useState(1);
+  const [chTotal, setChTotal] = useState(0);
+  const [chError, setChError] = useState(false);
+  const [retryCh, setRetryCh] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // ---- 匿名行为埋点状态（不存任何个人身份） ----
@@ -79,11 +97,19 @@ export default function App() {
 
   useEffect(() => {
     stats().then(setInfo).catch(() => {});
-    suggest(8)
+    suggest(12)
       .then((r) => {
-        if (r.queries?.length) setSugs(r.queries.slice(0, 8));
+        if (r.queries?.length) setSugs(r.queries.slice(0, 12));
       })
       .catch(() => {});
+    hotTrends()
+      .then((r) => {
+        setTrends(r);
+        const first = Object.keys(r.industries || {})[0];
+        if (first) setActiveInd(first);
+      })
+      .catch(() => {});
+    dau().then(setDauInfo).catch(() => {});
   }, []);
 
   /** 结算上一个查询的停留时长（“存留率”口径：≥5s 或有点击算满意） */
@@ -110,7 +136,7 @@ export default function App() {
   }, [flushStay]);
 
   const run = useCallback(
-    async (text: string, p: number, c: string, f: boolean) => {
+    async (text: string, p: number, c: string, k: string, t: string, f: boolean, s = sort) => {
       const query = text.trim();
       if (!query) {
         setHits([]);
@@ -130,7 +156,10 @@ export default function App() {
         const r = await search(query, {
           page: p,
           cat: c,
+          kind: k,
+          topic: t,
           file: f,
+          sort: s,
           signal: ctl.signal,
         });
         if (ctl.signal.aborted) return;
@@ -139,6 +168,9 @@ export default function App() {
         setMs(r.ms);
         setRecall(r.recall);
         setTerms(r.terms || []);
+        setSort(r.sort || s);
+        setSortOptions(r.sort_options || []);
+        setRelatedQueries(r.related_queries || []);
         setSearched(true);
         setPage(p);
       } catch (e) {
@@ -148,7 +180,7 @@ export default function App() {
         if (!ctl.signal.aborted) setLoading(false);
       }
     },
-    [flushStay],
+    [flushStay, sort],
   );
 
   // 结果真正渲染后：记曝光 + 开始计停留
@@ -183,7 +215,7 @@ export default function App() {
       return;
     }
     setLoading(true); // 立刻进入加载态，别等网络返回才给反馈
-    timer.current = window.setTimeout(() => run(v, 0, cat, fileOnly), DEBOUNCE);
+    timer.current = window.setTimeout(() => run(v, 0, cat, kind, topic, fileOnly), DEBOUNCE);
   };
 
   const submit = (v?: string) => {
@@ -192,18 +224,41 @@ export default function App() {
     if (timer.current) window.clearTimeout(timer.current);
     setQ(t);
     inputRef.current?.blur();
-    void run(t, 0, cat, fileOnly);
+    void run(t, 0, cat, kind, topic, fileOnly);
   };
 
   const pickCat = (c: string) => {
     setCat(c);
-    if (q.trim()) void run(q, 0, c, fileOnly);
+    if (q.trim()) void run(q, 0, c, kind, topic, fileOnly);
+  };
+
+  const pickKind = (k: string) => {
+    setKind(k);
+    if (q.trim()) void run(q, 0, cat, k, topic, fileOnly);
+  };
+
+  const pickTopic = (t: string) => {
+    setTopic(t);
+    if (q.trim()) void run(q, 0, cat, kind, t, fileOnly);
+  };
+
+  const pickSort = (s: string) => {
+    setSort(s);
+    if (q.trim()) void run(q, 0, cat, kind, topic, fileOnly, s);
+  };
+
+  const clearFacets = () => {
+    setCat("");
+    setKind("");
+    setTopic("");
+    setFileOnly(false);
+    if (q.trim()) void run(q, 0, "", "", "", false);
   };
 
   const toggleFile = () => {
     const next = !fileOnly;
     setFileOnly(next);
-    if (q.trim()) void run(q, 0, cat, next);
+    if (q.trim()) void run(q, 0, cat, kind, topic, next);
   };
 
   const pickSug = (s: string) => {
@@ -221,24 +276,41 @@ export default function App() {
   };
 
   // ---- 频道目录 ----
-  const loadChannels = useCallback(async (needle: string) => {
-    setChLoading(true);
-    try {
-      const r = await channels(needle);
-      setChs(r);
-      setChLoaded(true);
-    } catch {
-      setChs([]);
-    } finally {
-      setChLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
     if (tab !== "channels") return;
-    if (chTimer.current) window.clearTimeout(chTimer.current);
-    chTimer.current = window.setTimeout(() => void loadChannels(chQ), 250);
-  }, [tab, chQ, loadChannels]);
+    const controller = new AbortController();
+    const {signal} = controller;
+    setChLoading(true);
+    setChLoaded(false);
+    setChError(false);
+    setChs([]);
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await channels(chQ, chPage, signal);
+        if (signal.aborted) return;
+        setChs(result.items);
+        setChTotal(result.total);
+        setChLoaded(true);
+      } catch {
+        if (!signal.aborted) setChError(true);
+      } finally {
+        if (!signal.aborted) setChLoading(false);
+      }
+    }, chQ && chPage === 1 ? 250 : 0);
+    return () => {window.clearTimeout(timer); controller.abort()};
+  }, [tab, chQ, chPage, retryCh]);
+
+  const chPages = Math.ceil(chTotal / 40);
+  const chNav = chPages > 1 && (
+    <nav aria-label="频道分页" className="flex items-center justify-between text-sm">
+      {[1, chPage-1, 0, chPage+1, chPages].map((target, i) => i === 2 ?
+        <span key={i}>{chPage} / {chPages}</span> :
+        <button key={i} className="px-2 py-3 disabled:opacity-30" disabled={target < 1 || target > chPages || target === chPage || chLoading}
+          onClick={() => {setChs([]); setChPage(target); window.scrollTo(0,0)}}>
+          {["首页","上页","","下页","末页"][i]}
+        </button>)}
+    </nav>
+  );
 
   const pageCount = Math.max(1, Math.ceil(total / PAGE));
 
@@ -262,6 +334,7 @@ export default function App() {
           {info && !info.error ? (
             <span className="font-mono text-[10px] text-[var(--ink-faint)]">
               {info.channels} 频道 · {info.messages.toLocaleString()}
+              {dauInfo ? ` · 今日 ${dauInfo.dau_today} / 7日 ${dauInfo.wau_7d}` : ""}
             </span>
           ) : null}
         </div>
@@ -396,17 +469,163 @@ export default function App() {
               </button>
             </div>
 
-            {/* 推荐搜索：真实行为热度优先，冷启动用种子兜底 */}
-            {!searched && !q ? (
-              <div className="mt-2 grid grid-cols-4 gap-2">
-                {sugs.map((s) => (
+            {/* 结果类型（载体）：视频 / 图片 / 文件 */}
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[10.5px] text-[var(--ink-faint)]">类型</span>
+              {KIND_OPTIONS.map(([v, label]) => {
+                const on = kind === v;
+                return (
                   <button
-                    key={s}
-                    onClick={() => pickSug(s)}
-                    className="flex min-h-[44px] items-center justify-center rounded-xl border border-[var(--line)] px-2 text-[12.5px] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                    key={v || "all-kind"}
+                    onClick={() => pickKind(v)}
+                    className={`${CHIP} ${
+                      on
+                        ? "bg-[var(--accent)] font-semibold text-white"
+                        : "border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                    }`}
                     style={{ touchAction: "manipulation" }}
                   >
-                    {s}
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 内容分类（语义）：18+ / 游戏素材 / 游戏辅助 */}
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[10.5px] text-[var(--ink-faint)]">内容</span>
+              {TOPIC_OPTIONS.map(([v, label]) => {
+                const on = topic === v;
+                return (
+                  <button
+                    key={v || "all-topic"}
+                    onClick={() => pickTopic(v)}
+                    className={`${CHIP} ${
+                      on
+                        ? "bg-[var(--accent-2)] font-semibold text-black"
+                        : "border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                    }`}
+                    style={{ touchAction: "manipulation" }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+              {cat || kind || topic || fileOnly ? (
+                <button
+                  onClick={clearFacets}
+                  className={`${CHIP} border border-[var(--line)] text-[var(--ink-faint)] active:bg-[var(--panel-2)]`}
+                  style={{ touchAction: "manipulation" }}
+                >
+                  清除筛选
+                </button>
+              ) : null}
+            </div>
+
+            {/* 推荐搜索：真实行为热度 + 自动更新热点词 + 行业快捷词（免斜杠命令，一键直搜） */}
+            {!searched && !q ? (
+              <div className="mt-2 space-y-2">
+                <div className="grid grid-cols-4 gap-2">
+                  {sugs.slice(0, 8).map((s) => (
+                    <button
+                      key={s}
+                      onClick={() => pickSug(s)}
+                      className="flex min-h-[44px] items-center justify-center rounded-xl border border-[var(--line)] px-2 text-[12px] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                      style={{ touchAction: "manipulation" }}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+                {trends && Object.keys(trends.industries || {}).length > 0 ? (
+                  <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] p-2">
+                    <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                      <span className="text-[10.5px] text-[var(--ink-faint)]">行业</span>
+                      {Object.keys(trends.industries).map((ind) => (
+                        <button
+                          key={ind}
+                          type="button"
+                          onClick={() => setActiveInd(ind)}
+                          className={`${CHIP} ${
+                            activeInd === ind
+                              ? "bg-[var(--accent)] font-semibold text-white"
+                              : "border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                          }`}
+                          style={{ touchAction: "manipulation" }}
+                        >
+                          {ind}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(trends.industries[activeInd] || []).map((kw) => (
+                        <button
+                          key={kw}
+                          type="button"
+                          onClick={() => pickSug(kw)}
+                          className={`${CHIP} border border-[var(--line)] bg-[var(--bg)]/50 text-[var(--ink)] active:bg-[var(--panel-2)]`}
+                          style={{ touchAction: "manipulation" }}
+                        >
+                          {kw}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="mt-1.5 flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                <span className="shrink-0 text-[10.5px] text-[var(--ink-faint)]">热词</span>
+                {(trends?.hot_queries?.length ? trends.hot_queries : sugs)
+                  .slice(0, 8)
+                  .map((s) => (
+                    <button
+                      key={`bar-${s}`}
+                      type="button"
+                      onClick={() => pickSug(s)}
+                      className={`${CHIP} shrink-0 border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]`}
+                      style={{ touchAction: "manipulation" }}
+                    >
+                      {s}
+                    </button>
+                  ))}
+              </div>
+            )}
+
+            {/* 动态排序条（随点击次数与 PageRank 自动重排） */}
+            {searched && sortOptions.length > 0 ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <span className="text-[10.5px] text-[var(--ink-faint)]">排序</span>
+                {sortOptions.map((opt) => (
+                  <button
+                    key={opt.value}
+                    onClick={() => pickSort(opt.value)}
+                    className={`${CHIP} ${
+                      opt.active
+                        ? "bg-[var(--accent)] font-semibold text-white"
+                        : "border border-[var(--line)] text-[var(--ink-dim)] active:bg-[var(--panel-2)]"
+                    }`}
+                    style={{ touchAction: "manipulation" }}
+                  >
+                    {opt.label}
+                    {opt.count > 0 ? <span className="ml-1 opacity-75">({opt.count})</span> : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+
+            {/* 共点 PageRank 相关搜索词 */}
+            {searched && relatedQueries.length > 0 ? (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <span className="text-[10.5px] text-[var(--ink-faint)]">相关</span>
+                {relatedQueries.map((rq) => (
+                  <button
+                    key={rq}
+                    onClick={() => submit(rq)}
+                    className={`${CHIP} border border-[var(--line)] text-[var(--accent)] active:bg-[var(--panel-2)]`}
+                    style={{ touchAction: "manipulation" }}
+                  >
+                    {rq}
                   </button>
                 ))}
               </div>
@@ -446,7 +665,7 @@ export default function App() {
                 </svg>
                 <input
                   value={chQ}
-                  onChange={(e) => setChQ(e.target.value)}
+                  onChange={(e) => {setChs([]); setChQ(e.target.value); setChPage(1)}}
                   placeholder="搜频道名 / 用户名…"
                   enterKeyHint="search"
                   autoComplete="off"
@@ -458,7 +677,7 @@ export default function App() {
                 {chQ ? (
                   <button
                     type="button"
-                    onClick={() => setChQ("")}
+                    onClick={() => {setChs([]); setChQ(""); setChPage(1)}}
                     className="shrink-0 rounded-full p-1 text-[var(--ink-faint)] active:text-[var(--ink)]"
                     aria-label="清空"
                     style={{ touchAction: "manipulation" }}
@@ -550,7 +769,7 @@ export default function App() {
               <div className="mt-5 flex items-center justify-between gap-3">
                 <button
                   disabled={page === 0}
-                  onClick={() => run(q, page - 1, cat, fileOnly)}
+                  onClick={() => run(q, page - 1, cat, kind, topic, fileOnly)}
                   className="min-h-[44px] flex-1 rounded-xl border border-[var(--line)] text-[13.5px] text-[var(--ink-dim)] disabled:opacity-30 active:bg-[var(--panel-2)]"
                   style={{ touchAction: "manipulation" }}
                 >
@@ -561,7 +780,7 @@ export default function App() {
                 </span>
                 <button
                   disabled={page + 1 >= pageCount}
-                  onClick={() => run(q, page + 1, cat, fileOnly)}
+                  onClick={() => run(q, page + 1, cat, kind, topic, fileOnly)}
                   className="min-h-[44px] flex-1 rounded-xl border border-[var(--line)] text-[13.5px] text-[var(--ink-dim)] disabled:opacity-30 active:bg-[var(--panel-2)]"
                   style={{ touchAction: "manipulation" }}
                 >
@@ -599,11 +818,8 @@ export default function App() {
           <>
             {chs.length > 0 ? (
               <div className="mt-3 space-y-2.5">
-                {!chQ.trim() ? (
-                  <p className="text-[11px] text-[var(--ink-faint)]">
-                    共 <b className="text-[var(--ink-dim)]">{chs.length}</b> 个频道，按人数排序
-                  </p>
-                ) : null}
+                <p className="text-xs text-[var(--ink-dim)]">共 {chTotal} 条 · 已索引优先 · 每页 40 条</p>
+                {chNav}
                 {chs.map((c) => (
                   <a
                     key={`${c.source || "joined"}:${c.cid}`}
@@ -646,9 +862,10 @@ export default function App() {
                     ) : null}
                   </a>
                 ))}
+                {chNav}
               </div>
             ) : null}
-
+            {chError && <button onClick={() => setRetryCh(x => x+1)}>频道加载失败，点击重试</button>}
             {chLoaded && !chLoading && chs.length === 0 ? (
               <div className="mt-16 text-center text-[13px] text-[var(--ink-dim)]">
                 没找到包含「{chQ}」的频道

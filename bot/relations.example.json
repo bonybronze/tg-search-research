@@ -1,0 +1,20 @@
+{
+  "entities": [
+    {
+      "id": "bangumi:178431",
+      "title": "死に逝く君、館に芽吹く憎悪",
+      "aliases": ["死馆", "死館", "逝去的你、于馆中萌生的憎恶", "濒死轮回的卿于馆中萌生的憎恶", "逝去的你，馆里苏醒的罪恶"],
+      "adult": true,
+      "source": "https://bgm.tv/subject/178431"
+    }
+  ],
+  "relations": [
+    {
+      "topics": ["十二神器", "12神器", "十二の神器", "G吧十二神器", "Galgame吧十二神器", "twelve sacred treasures", "twelve divine artifacts"],
+      "entity": "bangumi:178431",
+      "kind": "related_not_member",
+      "note": "有玩家称为「第十三神器」或「准神器」，并非公认名单成员。",
+      "source": "https://zh.moegirl.org.cn/Galgame%E5%90%A7%E5%8D%81%E4%BA%8C%E7%A5%9E%E5%99%A8#发展"
+    }
+  ]
+}

@@ -31,6 +31,12 @@ pub struct SearchCmd {
     /// 分类筛选：game / software / video / image / ebook / music / news / chat
     #[arg(default = "")]
     pub cat: String,
+    /// 结果类型（载体）：video / image / file（也接受 视频/图片/文件）
+    #[arg(default = "")]
+    pub kind: String,
+    /// 内容分类：adult / game_asset / game_tool（也接受 18+/游戏素材/游戏辅助）
+    #[arg(default = "")]
+    pub topic: String,
     /// 只看带文件的消息（排除纯文本）
     pub file: bool,
     /// 最小体积（字节），例如 1048576 = 1 MiB
@@ -50,8 +56,22 @@ fn run_search(a: &SearchCmd, _ctx: &Context) -> Result<serde_json::Value, AppErr
         .unwrap_or_else(|_| PathBuf::from("index"));
     let engine =
         open_engine(&db, &idx).map_err(|e| AppError::Runtime(format!("装载索引失败: {e}")))?;
-    let mut r = search_body(&engine, &a.q, a.page, &a.cat, a.file, a.min_size, a.limit)
-        .map_err(|e| AppError::Runtime(e.to_string()))?;
+    let mut r = search_body(
+        &engine,
+        &a.q,
+        a.page,
+        super::Filters {
+            cat: &a.cat,
+            kind: &a.kind,
+            topic: &a.topic,
+            only_file: a.file,
+            min_size: a.min_size,
+            safe: false,
+            sort: "",
+        },
+        a.limit,
+    )
+    .map_err(|e| AppError::Runtime(e.to_string()))?;
     r.hits.truncate(a.limit);
     serde_json::to_value(&r).map_err(|e| AppError::Runtime(e.to_string()))
 }

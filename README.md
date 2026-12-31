@@ -20,6 +20,7 @@
 - 网页：<https://tg.lilyco42.top>（Cloudflare Tunnel → Radxa A7A 本机 `:8080`）
 - Telegram 机器人：<https://t.me/lyco_42_bot>（私聊直接发关键词，或任意群 inline）
 - 接口自描述：`/llms.txt`、`/openapi.json`、`/themes`、`/.well-known/agent.json`
+- 跨语言召回、公开预览和作品目录的生成与验证 → [`docs/13-跨语言检索.md`](docs/13-跨语言检索.md)
 - 公开入口经 [racknerd-la](docs/12-推广与变现.md) 的反向 SSH + cloudflared 暴露，板端只监听内网；`tgsearch-tunnel.service` 随板子自启。
 > - 标签与分类体系 → [`docs/08-标签与分类体系.md`](docs/08-标签与分类体系.md)
 > - 架构与实现（含机器人） → [`docs/09-架构与实现.md`](docs/09-架构与实现.md)
@@ -54,6 +55,8 @@ tgsearch index --rebuild       # 重建索引
 | 热门 | `/hot` 或 `/reso`（6 个高频种子词检索 + 精排，约 60ms） |
 | 频道 | `/ch 频道名` 或 `/daoh 频道名`（`t.me` 链接，按人数降序） |
 | 分类 | `/cats` 按钮，或 `/search +游戏/+视频/+软件/+电子书…` |
+| 结果类型 | `#视频` `#图片` `#文件` 前缀，或结果下方的「类型」按钮行 |
+| 内容分类 | `@辅助` `@素材` `@18+` 前缀，或「内容」按钮行；可与类型/分类叠加 |
 | 其他 | `/start` `/help` `/stats` `/submit 链接` `/report 说明` |
 
 机器人**不重复打开索引**：走本机 `http://127.0.0.1:8080/api/*`，进程 RSS 约 4 MiB。

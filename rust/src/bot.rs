@@ -25,10 +25,10 @@
 //! 已存在的元数据检索出来，并**始终**给出原帖 `t.me` 链接——用户点进去是在
 //! Telegram 里看原频道，不是我们分发内容。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 // ============================================================================
@@ -184,7 +184,7 @@ impl Tg {
                     .unwrap_or_else(|| format!("HTTP {code}"));
                 Err(TgError::Api(code as i64, desc))
             }
-            Err(ureq::Error::Transport(t)) => Err(TgError::Transport(t.to_string())),
+            Err(ureq::Error::Transport(t)) => Err(TgError::Transport(format!("{method}: {:?}", t.kind()))),
         }
     }
 
@@ -207,7 +207,21 @@ impl Tg {
     }
 
     fn send_message(&self, body: Value) -> Result<Value, TgError> {
-        self.call("sendMessage", &body)
+        // Retry only an explicit payload rejection. A transport failure may already have delivered.
+        let result = match self.call("sendMessage", &body) {
+            Err(TgError::Api(400, reason)) if ["parse entities", "parse message text", "button_data_invalid", "button_url_invalid", "message is too long", "reply markup", "keyboard button"].iter().any(|x|reason.to_lowercase().contains(x)) => {
+                eprintln!("tgsearch bot: sendMessage rejected=400 fallback=plain");
+                let text: String = body["text"].as_str().unwrap_or_default().chars().take(2000).collect();
+                self.call("sendMessage", &json!({"chat_id":body["chat_id"],"text":text,"disable_web_page_preview":true}))
+            }
+            other => other,
+        };
+        match &result {
+            Ok(_) => eprintln!("tgsearch bot: sendMessage accepted"),
+            Err(TgError::Api(code,_)) => eprintln!("tgsearch bot: sendMessage rejected={code}"),
+            Err(_) => eprintln!("tgsearch bot: sendMessage unconfirmed"),
+        }
+        result
     }
 
     fn edit_message(&self, body: Value) -> Result<Value, TgError> {
@@ -293,9 +307,9 @@ struct Me {
 }
 
 #[derive(Debug, Deserialize)]
-struct Update {
+pub(crate) struct Update {
     #[serde(default)]
-    update_id: i64,
+    pub(crate) update_id: i64,
     #[serde(default)]
     message: Option<Message>,
     #[serde(default)]
@@ -370,8 +384,14 @@ struct CallbackQuery {
 // ============================================================================
 
 /// 检索服务返回的一条结果。字段名与 `/api/search` 的 JSON 一一对应。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Hit {
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub match_kind: String,
+    #[serde(default)]
+    pub source: String,
     pub channel: String,
     #[serde(default)]
     pub channel_title: String,
@@ -386,13 +406,41 @@ pub struct Hit {
     pub size_h: String,
     #[serde(default)]
     pub category: String,
+    /// 结果类型（载体）：video / image / file
+    #[serde(default)]
+    pub kind: String,
+    /// 内容分类：game_tool / adult / game_asset / other
+    #[serde(default)]
+    pub topic: String,
     #[serde(default)]
     pub date: Option<i64>,
     #[serde(default)]
     pub link: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// 一次检索的筛选条件：分类 + 结果类型（载体）+ 内容分类（语义）。
+/// 三个维度互不覆盖，传给后端按 AND 过滤。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Facets {
+    cat: String,
+    kind: String,
+    topic: String,
+}
+
+impl Facets {
+    fn new(cat: &str, kind: &str, topic: &str) -> Self {
+        Self {
+            cat: cat.to_string(),
+            kind: kind.to_string(),
+            topic: topic.to_string(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.cat.is_empty() && self.kind.is_empty() && self.topic.is_empty()
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct SearchResp {
     #[serde(default)]
     total: usize,
@@ -450,25 +498,194 @@ impl ChannelHit {
     }
 }
 
+#[derive(Deserialize)]
+struct Knowledge {
+    entities: Vec<Entity>,
+    relations: Vec<Relation>,
+}
+
+#[derive(Deserialize)]
+struct Entity {
+    id: String,
+    title: String,
+    aliases: Vec<String>,
+    adult: bool,
+    source: String,
+}
+
+#[derive(Deserialize)]
+struct Relation {
+    topics: Vec<String>,
+    entity: String,
+    kind: String,
+    source: String,
+}
+
+fn collect_hits(hits: impl IntoIterator<Item = Hit>) -> Vec<Hit> {
+    let mut seen = HashSet::new();
+    hits.into_iter()
+        .filter(|h| !h.link.is_empty() && seen.insert(h.link.to_ascii_lowercase()))
+        .collect()
+}
+
+fn paginate(mut resp: SearchResp, page: usize, limit: usize) -> SearchResp {
+    let limit = limit.clamp(1, 50);
+    resp.total = resp.hits.len();
+    resp.recall = resp.recall.max(resp.total);
+    resp.page_size = limit;
+    resp.hits = resp
+        .hits
+        .into_iter()
+        .skip(page.saturating_mul(limit))
+        .take(limit)
+        .collect();
+    resp
+}
+
 /// 检索服务客户端。每次查询独立发 HTTP，不缓存——缓存会让「刚采集的新内容
 /// 搜不到」变成难以解释的现象，而本机 loopback 的代价只有亚毫秒。
 struct Search {
     agent: ureq::Agent,
     base: String,
+    safe: bool,
+    knowledge: Knowledge,
+    dense: Option<(u16, ureq::Agent)>,
 }
 
 impl Search {
     fn new(cfg: &BotConfig) -> Self {
+        Self::from_settings(&cfg.api, cfg.safe)
+    }
+
+    fn from_settings(api: &str, safe: bool) -> Self {
+        let dense = std::env::var("TGSEARCH_BOT_DENSE_PORT")
+            .ok()
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+            .map(|port| {
+                (
+                    port,
+                    ureq::AgentBuilder::new()
+                        .redirects(0)
+                        .timeout(Duration::from_millis(450))
+                        .build(),
+                )
+            });
         Self {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(3))
                 .timeout_read(Duration::from_secs(20))
                 .build(),
-            base: cfg.api.trim_end_matches('/').to_string(),
+            base: api.trim_end_matches('/').to_string(),
+            safe,
+            knowledge: serde_json::from_str(include_str!("../../bot/relations.example.json"))
+                .expect("embedded search relations"),
+            dense,
         }
     }
 
-    fn query(&self, q: &str, page: usize, cat: &str, limit: usize) -> Result<SearchResp, String> {
+    fn query(
+        &self,
+        q: &str,
+        page: usize,
+        facets: &Facets,
+        limit: usize,
+    ) -> Result<SearchResp, String> {
+        let started = std::time::Instant::now();
+        let key = lilyco_search::normalize(q);
+        let same = |s: &str| lilyco_search::normalize(s) == key;
+        if let Some(entity) = self
+            .knowledge
+            .entities
+            .iter()
+            .find(|e| same(&e.title) || e.aliases.iter().any(|s| same(s)))
+        {
+            if self.safe && entity.adult {
+                return Ok(paginate(SearchResp::default(), page, limit));
+            }
+            let mut resp = self.query_raw(&entity.title, 0, facets, 50)?;
+            for hit in &mut resp.hits {
+                if hit.source != "catalog" && matches!(hit.match_kind.as_str(), "exact" | "alias") {
+                    hit.match_kind = "verified_alias".into();
+                    hit.evidence = entity.source.clone();
+                }
+            }
+            return Ok(paginate(resp, page, limit));
+        }
+        if let Some(relation) = self
+            .knowledge
+            .relations
+            .iter()
+            .find(|r| r.kind == "related_not_member" && r.topics.iter().any(|s| same(s)))
+        {
+            let mut resp = self.query_raw(&relation.topics[0], 0, facets, 50)?;
+            let to_append = self
+                .knowledge
+                .entities
+                .iter()
+                .find(|e| e.id == relation.entity && !(self.safe && e.adult));
+            if let Some(entity) = to_append {
+                // A supplemental lookup must not take down the regular search.
+                if let Ok(related) = self.query_raw(&entity.title, 0, facets, 50) {
+                    let (top, rest): (Vec<_>, Vec<_>) = resp.hits.into_iter().partition(|h| {
+                        matches!(h.match_kind.as_str(), "exact" | "alias" | "topic")
+                    });
+                    let extra = related
+                        .hits
+                        .into_iter()
+                        .filter(|h| h.match_kind == "exact" && h.source != "catalog")
+                        .map(|mut h| {
+                            h.match_kind = "related_not_member".into();
+                            h.evidence = relation.source.clone();
+                            h
+                        });
+                    resp.hits = collect_hits(top.into_iter().chain(extra).chain(rest));
+                    resp.terms.extend(related.terms);
+                }
+            }
+            resp.ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(paginate(resp, page, limit));
+        }
+        let resp = self.query_raw(q, page, facets, limit)?;
+        if resp.total != 0 || !facets.is_empty() || self.safe || q.chars().count() < 8 {
+            return Ok(resp);
+        }
+        let Some((port, agent)) = &self.dense else {
+            return Ok(resp);
+        };
+        // Only zero-result, unfiltered queries are sent to the local tunnel.
+        // No Telegram token, user ID or group context is sent to the encoder.
+        let url = format!("http://127.0.0.1:{port}/search?q={}", urlencode(q));
+        let Ok(hits) = agent
+            .get(&url)
+            .call()
+            .and_then(|r| Ok(r.into_json::<Vec<Hit>>()?))
+        else {
+            return Ok(resp);
+        };
+        let hits = collect_hits(
+            hits.into_iter()
+                .take(5)
+                .filter(|h| h.link.starts_with("https://t.me/") && h.match_kind == "vector"),
+        );
+        Ok(paginate(
+            SearchResp {
+                hits,
+                ms: started.elapsed().as_secs_f64() * 1000.0,
+                ..resp
+            },
+            page,
+            limit,
+        ))
+    }
+
+    fn query_raw(
+        &self,
+        q: &str,
+        page: usize,
+        facets: &Facets,
+        limit: usize,
+    ) -> Result<SearchResp, String> {
         let mut url = format!(
             "{}/api/search?q={}&page={}&limit={}",
             self.base,
@@ -476,8 +693,17 @@ impl Search {
             page,
             limit
         );
-        if !cat.is_empty() {
-            url.push_str(&format!("&cat={}", urlencode(cat)));
+        if !facets.cat.is_empty() {
+            url.push_str(&format!("&cat={}", urlencode(&facets.cat)));
+        }
+        if !facets.kind.is_empty() {
+            url.push_str(&format!("&kind={}", urlencode(&facets.kind)));
+        }
+        if !facets.topic.is_empty() {
+            url.push_str(&format!("&topic={}", urlencode(&facets.topic)));
+        }
+        if self.safe {
+            url.push_str("&safe=true");
         }
         let r = self
             .agent
@@ -577,6 +803,24 @@ const CAT_LABEL: &[(&str, &str)] = &[
     ("other", "其他"),
 ];
 
+fn kind_label(k: &str) -> Option<&'static str> {
+    match k {
+        "video" => Some("视频"),
+        "image" => Some("图片"),
+        "file" => Some("文件"),
+        _ => None,
+    }
+}
+
+fn topic_label(t: &str) -> Option<&'static str> {
+    match t {
+        "adult" => Some("18+"),
+        "game_asset" => Some("游戏素材"),
+        "game_tool" => Some("游戏辅助"),
+        _ => None,
+    }
+}
+
 fn cat_label(c: &str) -> &'static str {
     CAT_LABEL
         .iter()
@@ -644,62 +888,40 @@ fn snippet(body: &str, terms: &[String], width: usize) -> String {
         return String::new();
     }
     // 优先用长 term 定位（2-gram 比单字更有区分度）。
-    let lower = flat.to_lowercase();
-    let mut pos = None;
-    // 先找 2 字以上（更有区分度），找不到再退到单字。
-    for min_len in [2usize, 1] {
-        for t in terms.iter().filter(|t| t.chars().count() >= min_len) {
-            if let Some(p) = lower.find(&t.to_lowercase()) {
-                pos = Some(p);
-                break;
-            }
-        }
-        if pos.is_some() {
-            break;
-        }
-    }
-    let start = match pos {
-        Some(p) => {
-            // 往前退一点，让命中词不出现在行首，读起来更自然。
-            let byte_pos = p.min(flat.len());
-            let chars_before = flat[..byte_pos].chars().count();
-            chars_before.saturating_sub(width / 3)
-        }
-        None => 0,
-    };
+    // Keep byte offsets stable: full Unicode lowercasing may expand characters (İ).
+    // Highlight raw text once, then escape it, never search inside inserted HTML.
+    let lower = flat.to_ascii_lowercase();
+    let mut needles: Vec<_> = terms
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    let start = needles
+        .iter()
+        .find_map(|t| lower.find(t))
+        .map(|p| flat[..p].chars().count().saturating_sub(width / 3))
+        .unwrap_or(0);
     let seg: String = flat.chars().skip(start).take(width).collect();
     let truncated_tail = flat.chars().count() > start + width;
-
-    // 高亮：按长度倒序替换，避免短词先吃掉长词的一部分。
-    let mut marked = esc(&seg);
-    let mut sorted: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 2).collect();
-    sorted.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
-    for t in sorted {
-        let needle = esc(t);
-        if needle.is_empty() {
-            continue;
+    needles.retain(|s| s.chars().count() >= 2);
+    needles.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let lower = seg.to_ascii_lowercase();
+    let mut marked = String::new();
+    let mut offset = 0;
+    while offset < seg.len() {
+        if let Some(term) = needles
+            .iter()
+            .find(|s| lower[offset..].starts_with(s.as_str()))
+        {
+            marked.push_str("<b>");
+            marked.push_str(&esc(&seg[offset..offset + term.len()]));
+            marked.push_str("</b>");
+            offset += term.len();
+        } else {
+            let end = offset + seg[offset..].chars().next().unwrap().len_utf8();
+            marked.push_str(&esc(&seg[offset..end]));
+            offset = end;
         }
-        // 大小写不敏感替换（ASCII 侧；中文无大小写，等价于精确匹配）
-        let hay = marked.to_lowercase();
-        let needle_l = needle.to_lowercase();
-        let mut out = String::with_capacity(marked.len() + 16);
-        let mut i = 0;
-        while let Some(p) = hay[i..].find(&needle_l) {
-            let abs = i + p;
-            // 已经包在 <b> 里就跳过，避免嵌套
-            if marked[..abs].ends_with("<b>") {
-                out.push_str(&marked[i..abs + needle.len()]);
-                i = abs + needle.len();
-                continue;
-            }
-            out.push_str(&marked[i..abs]);
-            out.push_str("<b>");
-            out.push_str(&marked[abs..abs + needle.len()]);
-            out.push_str("</b>");
-            i = abs + needle.len();
-        }
-        out.push_str(&marked[i..]);
-        marked = out;
     }
 
     let mut s = String::new();
@@ -737,6 +959,20 @@ fn render_hit(h: &Hit, n: usize, terms: &[String]) -> String {
 
     // 元信息行：大小 · 类型 · 日期 · 分类
     let mut meta: Vec<String> = Vec::new();
+    match h.match_kind.as_str() {
+        "alias" => meta.push("别名 / 译名".into()),
+        "topic" => meta.push("主题成员 · 匹配作品名".into()),
+        "catalog" => meta.push("作品目录 · 非 Telegram 帖子".into()),
+        "semantic" => meta.push("语义相关 · 非同义".into()),
+        "verified_alias" => meta.push("已核验作品别名".into()),
+        "related_not_member" => meta.push("相关作品 · 非名单成员".into()),
+        "vector" => meta.push("Transformer 语义候选 · 待核验".into()),
+        "near" | "words" => meta.push("分词匹配".into()),
+        _ => {}
+    }
+    if h.source == "public" {
+        meta.push("公开预览".into());
+    }
     if is_file && !h.size_h.is_empty() {
         meta.push(h.size_h.clone());
     }
@@ -776,6 +1012,9 @@ fn render_hit(h: &Hit, n: usize, terms: &[String]) -> String {
             esc(&h.link),
             esc(&label)
         ));
+    }
+    if !h.evidence.is_empty() {
+        lines.push(format!("<a href=\"{}\">关联出处</a>", esc(&h.evidence)));
     }
     lines.join("\n")
 }
@@ -837,29 +1076,208 @@ fn hot_keyboard(page: usize, total: usize, page_size: usize, cat: &str) -> Value
     json!({"inline_keyboard": kb})
 }
 
-/// 分页键盘。callback_data 上限 64 字节，所以查询词截到 40 字节并做
-/// 「按字符截断」——按字节截会把中文切成半个字符，TG 会拒绝。
-fn page_keyboard(query: &str, page: usize, total: usize, page_size: usize, cat: &str) -> Value {
+/// callback_data 的紧凑编码：TG 上限 64 字节。
+/// 用单字母代码表示三个筛选维度，`-` 表示不限。
+fn cb_cat(c: &str) -> &'static str {
+    match c {
+        "game" => "g",
+        "video" => "v",
+        "image" => "i",
+        "software" => "s",
+        "ebook" => "e",
+        "music" => "m",
+        "chat" => "c",
+        "archive" => "z",
+        "adult" => "a",
+        "news" => "n",
+        _ => "-",
+    }
+}
+fn cb_cat_dec(s: &str) -> &'static str {
+    match s {
+        "g" => "game",
+        "v" => "video",
+        "i" => "image",
+        "s" => "software",
+        "e" => "ebook",
+        "m" => "music",
+        "c" => "chat",
+        "z" => "archive",
+        "a" => "adult",
+        "n" => "news",
+        _ => "",
+    }
+}
+fn cb_kind(k: &str) -> &'static str {
+    match k {
+        "video" => "v",
+        "image" => "i",
+        "file" => "f",
+        _ => "-",
+    }
+}
+fn cb_kind_dec(s: &str) -> &'static str {
+    match s {
+        "v" => "video",
+        "i" => "image",
+        "f" => "file",
+        _ => "",
+    }
+}
+fn cb_topic(t: &str) -> &'static str {
+    match t {
+        "adult" => "a",
+        "game_asset" => "s",
+        "game_tool" => "t",
+        _ => "-",
+    }
+}
+fn cb_topic_dec(s: &str) -> &'static str {
+    match s {
+        "a" => "adult",
+        "s" => "game_asset",
+        "t" => "game_tool",
+        _ => "",
+    }
+}
+
+/// 按字节预算截断查询词（不切坏 UTF-8），保证 callback_data ≤ 64 字节。
+fn qkey_of(query: &str) -> String {
+    let mut out = String::new();
+    for ch in query.chars() {
+        if out.len() + ch.len_utf8() > 40 {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 回调按钮解析结果。`f` 切筛选（回到第 0 页），`n` 翻页；
+/// 旧消息里的 `c`/`p` 回调仍按旧格式解析（kind/topic 为空）。
+#[derive(Debug, PartialEq)]
+enum CbAction {
+    Page {
+        page: usize,
+        facets: Facets,
+        qkey: String,
+    },
+}
+
+fn parse_callback(data: &str) -> Option<CbAction> {
+    let (kind, rest) = data.split_once('|')?;
+    match kind {
+        "f" => {
+            let mut it = rest.splitn(4, '|');
+            let c = it.next()?;
+            let k = it.next()?;
+            let t = it.next()?;
+            let qkey = it.next().unwrap_or("");
+            Some(CbAction::Page {
+                page: 0,
+                facets: Facets::new(cb_cat_dec(c), cb_kind_dec(k), cb_topic_dec(t)),
+                qkey: qkey.to_string(),
+            })
+        }
+        "n" => {
+            let mut it = rest.splitn(5, '|');
+            let page: usize = it.next()?.parse().ok()?;
+            let c = it.next()?;
+            let k = it.next()?;
+            let t = it.next()?;
+            let qkey = it.next().unwrap_or("");
+            Some(CbAction::Page {
+                page,
+                facets: Facets::new(cb_cat_dec(c), cb_kind_dec(k), cb_topic_dec(t)),
+                qkey: qkey.to_string(),
+            })
+        }
+        "c" => {
+            let (cat, qkey) = rest.split_once('|').unwrap_or((rest, ""));
+            Some(CbAction::Page {
+                page: 0,
+                facets: Facets::new(cat, "", ""),
+                qkey: qkey.to_string(),
+            })
+        }
+        "p" => {
+            let mut it = rest.splitn(3, '|');
+            let page: usize = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+            let cat = it.next().unwrap_or("");
+            let qkey = it.next().unwrap_or("");
+            Some(CbAction::Page {
+                page,
+                facets: Facets::new(cat, "", ""),
+                qkey: qkey.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// 分页键盘：翻页 + 结果类型 + 内容分类 + 分类切换。
+/// callback_data 上限 64 字节，查询词按字节预算截断。
+fn page_keyboard(
+    query: &str,
+    page: usize,
+    total: usize,
+    page_size: usize,
+    facets: &Facets,
+) -> Value {
     let pages = total.div_ceil(page_size.max(1));
+    let qkey = qkey_of(query);
+    let cc = cb_cat(&facets.cat);
+    let kc = cb_kind(&facets.kind);
+    let tc = cb_topic(&facets.topic);
+    let mut kb: Vec<Vec<Value>> = Vec::new();
     let mut row: Vec<Value> = Vec::new();
-    let q40: String = query.chars().take(28).collect();
     if page > 0 {
         row.push(json!({
             "text": "← 上一页",
-            "callback_data": format!("p|{}|{}|{}", page - 1, cat, q40)
+            "callback_data": format!("n|{}|{}|{}|{}|{}", page - 1, cc, kc, tc, qkey)
         }));
     }
     if page + 1 < pages {
         row.push(json!({
             "text": "下一页 →",
-            "callback_data": format!("p|{}|{}|{}", page + 1, cat, q40)
+            "callback_data": format!("n|{}|{}|{}|{}|{}", page + 1, cc, kc, tc, qkey)
         }));
     }
-    let mut kb: Vec<Vec<Value>> = Vec::new();
     if !row.is_empty() {
         kb.push(row);
     }
-    // 第二行：切分类（只放最常用的四个，多了会挤成一坨）
+    // 第二行：结果类型（载体）
+    let kinds = [("", "全部"), ("video", "视频"), ("image", "图片"), ("file", "文件")];
+    kb.push(
+        kinds
+            .iter()
+            .map(|(id, label)| {
+                json!({
+                    "text": if *id == facets.kind { format!("✓{label}") } else { (*label).to_string() },
+                    "callback_data": format!("f|{}|{}|{}|{}", cc, cb_kind(id), tc, qkey)
+                })
+            })
+            .collect(),
+    );
+    // 第三行：内容分类（语义）
+    let topics = [
+        ("", "全部"),
+        ("adult", "18+"),
+        ("game_asset", "游戏素材"),
+        ("game_tool", "游戏辅助"),
+    ];
+    kb.push(
+        topics
+            .iter()
+            .map(|(id, label)| {
+                json!({
+                    "text": if *id == facets.topic { format!("✓{label}") } else { (*label).to_string() },
+                    "callback_data": format!("f|{}|{}|{}|{}", cc, kc, cb_topic(id), qkey)
+                })
+            })
+            .collect(),
+    );
+    // 第四行：切分类（保留 kind/topic）
     let mut cats: Vec<Value> = Vec::new();
     for (id, label) in [
         ("", "全部"),
@@ -867,16 +1285,23 @@ fn page_keyboard(query: &str, page: usize, total: usize, page_size: usize, cat: 
         ("video", "视频"),
         ("software", "软件"),
     ] {
-        if id == cat {
+        if id == facets.cat {
             continue;
         }
         cats.push(json!({
             "text": label,
-            "callback_data": format!("c|{}|{}", id, q40)
+            "callback_data": format!("f|{}|{}|{}|{}", cb_cat(id), kc, tc, qkey)
         }));
     }
     if !cats.is_empty() {
         kb.push(cats);
+    }
+    // 有任何筛选时给一键清除（保留查询词）
+    if !facets.is_empty() {
+        kb.push(vec![json!({
+            "text": "清除筛选",
+            "callback_data": format!("f|-|-|-|{}", qkey)
+        })]);
     }
     if kb.is_empty() {
         Value::Null
@@ -1037,7 +1462,7 @@ impl Bot {
             .insert(uid, (q.to_string(), std::time::Instant::now()));
     }
 
-    fn handle_update(&mut self, u: Update) -> Result<(), String> {
+    pub(crate) fn handle_update(&mut self, u: Update) -> Result<(), String> {
         if let Some(q) = u.inline_query {
             return self.on_inline(q).map_err(|e| e.to_string());
         }
@@ -1045,7 +1470,12 @@ impl Bot {
             return self.on_callback(cb).map_err(|e| e.to_string());
         }
         if let Some(m) = u.message {
-            return self.on_message(m).map_err(|e| e.to_string());
+            let private = m.chat.r#type == "private" && m.text.is_some();
+            let start = std::time::Instant::now();
+            if private { eprintln!("tgsearch bot: private_text received"); }
+            let result = self.on_message(m);
+            if private { eprintln!("tgsearch bot: private_text handled={} ms={}",result.is_ok(),start.elapsed().as_millis()); }
+            return result;
         }
         if let Some(c) = u.chosen_inline_result {
             self.on_chosen_inline(c);
@@ -1091,19 +1521,19 @@ impl Bot {
             Some("search") => {
                 let q = arg.trim();
                 if q.is_empty() {
-                    self.reply(m.chat.id, "用法：<code>/search 关键词</code>\n也可以 <code>/search +游戏</code>（只看游戏）/ <code>/search ~游戏</code>（只要游戏）", None)
-                } else if let Some((cat, kw)) = parse_search_prefix(q) {
+                    self.reply(m.chat.id, "用法：<code>/search 关键词</code>\n也可以 <code>/search +游戏</code>（只看游戏）/ <code>/search #视频</code> / <code>/search @辅助</code>", None)
+                } else if let Some((facets, kw)) = parse_search_prefix(q) {
                     if kw.is_empty() {
                         self.reply(
                             m.chat.id,
-                            "用法：<code>/search +游戏</code> 只看该分类",
+                            "用法：<code>/search +游戏 #视频 @辅助 关键词</code>\n前缀可组合：+分类（+游戏）· #类型（#视频/#图片/#文件）· @内容（@辅助/@素材/@18+）",
                             None,
                         )
                     } else {
-                        self.search_and_send(m.chat.id, kw, 0, cat, uid)
+                        self.search_and_send(m.chat.id, kw, 0, &facets, uid)
                     }
                 } else {
-                    self.search_and_send(m.chat.id, q, 0, "", uid)
+                    self.search_and_send(m.chat.id, q, 0, &Facets::default(), uid)
                 }
             }
             // 对标极搜 `/daoh`：按频道名/用户名找频道（不是找消息）
@@ -1117,7 +1547,7 @@ impl Bot {
                 // 顺便把他想搜的东西当成搜索词再试一次（多数人是在打错斜杠）。
                 let q = format!("{other} {arg}").trim().to_string();
                 if q.chars().count() >= 1 && q.chars().count() <= 64 {
-                    self.search_and_send(m.chat.id, &q, 0, "", uid)
+                    self.search_and_send(m.chat.id, &q, 0, &Facets::default(), uid)
                 } else {
                     Ok(())
                 }
@@ -1134,7 +1564,7 @@ impl Bot {
                 if q.chars().count() > 64 {
                     return self.reply(m.chat.id, "关键词太长（上限 64 字）", None);
                 }
-                self.search_and_send(m.chat.id, q, 0, "", uid)
+                self.search_and_send(m.chat.id, q, 0, &Facets::default(), uid)
             }
         }
     }
@@ -1207,7 +1637,7 @@ impl Bot {
         }
         let resp = self
             .search
-            .query(&q, 0, "", self.cfg.inline_max)
+            .query(&q, 0, &Facets::default(), self.cfg.inline_max)
             .map_err(|e| e.to_string())?;
         let qkey: String = q.chars().take(28).collect();
         self.remember(uid, &qkey, &q, resp.total);
@@ -1313,19 +1743,13 @@ impl Bot {
             }
             return Ok(());
         }
-        // `c|cat|qkey` 切分类；`p|page|cat|qkey` 翻页。
-        // qkey 可能含 `|`（用户输入里带竖线），所以从第 2/3 个分隔符之后整段取。
-        let (page, cat, qkey) = if kind == "c" {
-            let (cat, qkey) = rest.split_once('|').unwrap_or((rest, ""));
-            (0usize, cat, qkey)
-        } else {
-            let mut it = rest.splitn(3, '|');
-            let pg: usize = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-            let cat = it.next().unwrap_or("");
-            let qkey = it.next().unwrap_or("");
-            (pg, cat, qkey)
+        // `f|cat|kind|topic|qkey` 切筛选；`n|page|cat|kind|topic|qkey` 翻页。
+        // qkey 可能含 `|`，所以最后一段整段取。
+        let Some(CbAction::Page { page, facets, qkey }) = parse_callback(&data) else {
+            let _ = self.tg.answer_callback(&cb.id, "这个按钮过期了");
+            return Ok(());
         };
-        if qkey.is_empty() && (kind != "c" || cat.is_empty()) {
+        if qkey.is_empty() && facets.is_empty() {
             let _ = self.tg.answer_callback(&cb.id, "这个按钮过期了");
             return Ok(());
         }
@@ -1354,7 +1778,7 @@ impl Bot {
             Some(msg_id),
             &query,
             page,
-            cat,
+            &facets,
             if msg_uid != 0 { msg_uid } else { uid },
         )
     }
@@ -1366,7 +1790,7 @@ impl Bot {
         chat_id: i64,
         query: &str,
         page: usize,
-        cat: &str,
+        facets: &Facets,
         uid: i64,
     ) -> Result<(), String> {
         if !self.allow(uid) {
@@ -1381,7 +1805,7 @@ impl Bot {
                 None,
             );
         }
-        self.send_page(chat_id, None, query, page, cat, uid)
+        self.send_page(chat_id, None, query, page, facets, uid)
             .map(|_| ())
     }
 
@@ -1493,7 +1917,7 @@ impl Bot {
         edit_msg: Option<i64>,
         query: &str,
         page: usize,
-        cat: &str,
+        facets: &Facets,
         uid: i64,
     ) -> Result<(), String> {
         let max_page = (self.cfg.max_results / self.cfg.page).max(1);
@@ -1509,14 +1933,17 @@ impl Bot {
                 max_page - 1,
                 max_page * self.cfg.page,
                 self.cfg.page,
-                cat,
+                facets,
             );
             return self.send_or_edit(chat_id, edit_msg, &text, kb);
         }
-        let resp = self
-            .search
-            .query(query, page, cat, self.cfg.page)
-            .map_err(|e| e.to_string())?;
+        let resp = match self.search.query(query, page, facets, self.cfg.page) {
+            Ok(resp) => resp,
+            Err(_) => {
+                eprintln!("tgsearch bot: search unavailable");
+                return self.reply(chat_id, "搜索服务暂时不可用，请稍后重试。", None);
+            }
+        };
         let all = self.visible(&resp.hits);
         let hidden = resp.hits.len().saturating_sub(all.len());
         let page_size = if resp.page_size == 0 {
@@ -1531,22 +1958,32 @@ impl Bot {
         if all.is_empty() && resp.total > 0 && page > 0 {
             let last = resp.total.div_ceil(page_size).saturating_sub(1);
             let text = format!("这一页已经翻到底了（共 {} 条）。", resp.total);
-            let kb = page_keyboard(query, last, resp.total, page_size, cat);
+            let kb = page_keyboard(query, last, resp.total, page_size, facets);
             return self.send_or_edit(chat_id, edit_msg, &text, kb);
         }
         if all.is_empty() {
-            let text = format!(
+            let mut text = format!(
                 "🔍 <b>{}</b>\n\n没找到。\n\n试试：\n\
                  · 缩短关键词（「和平精英破解版」→「和平精英」）\n\
                  · 只留中文主体或只留文件名片段\n\
-                 · 换一个分类（点下方按钮）",
+                 · 换一个分类或清除筛选（点下方按钮）",
                 esc(query)
             );
-            let kb = if cat.is_empty() {
-                Value::Null
-            } else {
-                page_keyboard(query, 0, 0, page_size, "")
-            };
+            if !facets.is_empty() {
+                let mut f: Vec<String> = Vec::new();
+                if let Some(v) = kind_label(&facets.kind) {
+                    f.push(v.to_string());
+                }
+                if let Some(v) = topic_label(&facets.topic) {
+                    f.push(v.to_string());
+                }
+                if !facets.cat.is_empty() {
+                    f.push(cat_label(&facets.cat).to_string());
+                }
+                text.push_str(&format!("\n\n当前筛选：{}", f.join(" · ")));
+            }
+            // 零结果也保留筛选按钮，方便直接切到别的组合或一键清除
+            let kb = page_keyboard(query, 0, 0, page_size, facets);
             return self.send_or_edit(chat_id, edit_msg, &text, kb);
         }
 
@@ -1561,8 +1998,14 @@ impl Bot {
         if resp.total > total_shown {
             head.push(format!("（仅显示前 {}）", total_shown));
         }
-        if !cat.is_empty() {
-            head.push(cat_label(cat).to_string());
+        if !facets.cat.is_empty() {
+            head.push(cat_label(&facets.cat).to_string());
+        }
+        if let Some(v) = kind_label(&facets.kind) {
+            head.push(v.to_string());
+        }
+        if let Some(v) = topic_label(&facets.topic) {
+            head.push(v.to_string());
         }
         head.push(format!("{:.0} ms", resp.ms));
         out.push_str(&format!(" — {}\n", head.join(" · ")));
@@ -1573,7 +2016,7 @@ impl Bot {
             ));
         }
         if hidden > 0 {
-            out.push_str(&format!("<i>已过滤 {hidden} 条成人内容</i>\n"));
+            out.push_str(&format!("<i>已过滤 {hidden} 条成人或未分级内容</i>\n"));
         }
         out.push('\n');
 
@@ -1596,12 +2039,11 @@ impl Bot {
             "sid": format!("tg:{uid}"),
             "items": all
                 .iter()
-                .skip(start)
                 .take(page_size.min(50))
                 .map(|h| json!([h.channel.clone(), h.msg_id]))
                 .collect::<Vec<_>>(),
         }));
-        let kb = page_keyboard(query, page, total_shown, page_size, cat);
+        let kb = page_keyboard(query, page, total_shown, page_size, facets);
         let r = self.send_or_edit(chat_id, edit_msg, out.trim_end(), kb);
         if r.is_ok() {
             self.mark_stay(uid, query);
@@ -1820,7 +2262,7 @@ impl Bot {
     fn visible(&self, hits: &[Hit]) -> Vec<Hit> {
         if self.cfg.safe {
             hits.iter()
-                .filter(|h| !is_adult(&h.category))
+                .filter(|h| h.source != "public" && !is_adult(&h.category))
                 .cloned()
                 .collect()
         } else {
@@ -1890,16 +2332,19 @@ impl Bot {
              · 单字：游、剧\n\
              · 文件名片段：apk、mod、vip\n\
              · 数字版本号：1.2.3\n\
-             · 指定分类：<code>/search +游戏 和平精英</code>\n\n\
+             · 指定分类：<code>/search +游戏 和平精英</code>\n\
+             · 结果类型：<code>#视频</code> <code>#图片</code> <code>#文件</code>（按载体）\n\
+             · 内容分类：<code>@辅助</code> <code>@素材</code> <code>@18+</code>（按语义）\n\
+             · 可叠加：<code>/search #图片 @素材 王者荣耀</code>，结果下方也能点按钮切换\n\n\
              <b>命令</b>\n\
-             /search 关键词 — 搜索资源（可加 +分类 前缀）\n\
+             /search 关键词 — 搜索资源（可加 +分类 / #类型 / @内容 前缀）\n\
              /hot 或 /reso — 近期热门\n\
              /ch 频道名 或 /daoh 频道名 — 搜频道\n\
              /cats — 按分类看\n\
              /submit 链接 — 提交公开频道/资源（人工审核）\n\
              /report 说明 — 举报失效/侵权内容\n\
              /stats — 索引规模\n\n\
-             <i>只索引本账号已加入的频道，结果给原帖链接，点进去在 Telegram 里看。\n\
+             <i>搜索本地索引、公开预览和作品目录，结果标明来源，点进去在 Telegram 里看。\n\
              本机器人不托管任何文件，仅提供公开元数据检索。</i>"
         )
     }
@@ -1930,24 +2375,63 @@ fn fmt_people(n: i64) -> String {
 ///   `+游戏 和平精英` → 只搜 game 分类
 ///   `+视频 咒术回战` → 只搜 video 分类
 /// 分类名可以是中文或内部 id。没有前缀返回 None。
-fn parse_search_prefix(q: &str) -> Option<(&'static str, &str)> {
-    let (first, rest) = q.split_once(char::is_whitespace)?;
-    if !first.starts_with('+') {
-        return None;
+fn parse_search_prefix(q: &str) -> Option<(Facets, &str)> {
+    let mut facets = Facets::default();
+    let mut rest = q.trim();
+    let mut matched = false;
+    // 前缀可叠加：+游戏 #视频 @辅助 关键词
+    loop {
+        let (first, tail) = match rest.split_once(char::is_whitespace) {
+            Some((f, t)) => (f, t.trim_start()),
+            None => (rest, ""),
+        };
+        let mut hit = true;
+        if let Some(key) = first.strip_prefix('+') {
+            let cat: &'static str = match key.to_ascii_lowercase().as_str() {
+                "游戏" | "game" => "game",
+                "软件" | "software" => "software",
+                "视频" | "video" => "video",
+                "图片" | "image" => "image",
+                "电子书" | "ebook" | "书" => "ebook",
+                "音乐" | "music" => "music",
+                "吃瓜" | "chat" => "chat",
+                "压缩包" | "archive" | "zip" => "archive",
+                _ => return if matched { Some((facets, rest)) } else { None },
+            };
+            facets.cat = cat.to_string();
+        } else if let Some(key) = first.strip_prefix('#') {
+            let kind: &'static str = match key.to_ascii_lowercase().as_str() {
+                "视频" | "video" => "video",
+                "图片" | "image" | "img" => "image",
+                "文件" | "file" => "file",
+                _ => return if matched { Some((facets, rest)) } else { None },
+            };
+            facets.kind = kind.to_string();
+        } else if let Some(key) = first.strip_prefix('@') {
+            let topic: &'static str = match key.to_ascii_lowercase().as_str() {
+                "辅助" | "tool" | "game_tool" => "game_tool",
+                "素材" | "asset" | "game_asset" => "game_asset",
+                "18+" | "18" | "r18" | "adult" | "成人" => "adult",
+                _ => return if matched { Some((facets, rest)) } else { None },
+            };
+            facets.topic = topic.to_string();
+        } else {
+            hit = false;
+        }
+        if !hit {
+            break;
+        }
+        matched = true;
+        rest = tail;
+        if rest.is_empty() {
+            break;
+        }
     }
-    let key = first[1..].to_ascii_lowercase();
-    let cat: &'static str = match key.as_str() {
-        "游戏" | "game" => "game",
-        "软件" | "software" => "software",
-        "视频" | "video" => "video",
-        "图片" | "image" => "image",
-        "电子书" | "ebook" | "书" => "ebook",
-        "音乐" | "music" => "music",
-        "吃瓜" | "chat" => "chat",
-        "压缩包" | "archive" | "zip" => "archive",
-        _ => return None,
-    };
-    Some((cat, rest.trim()))
+    if matched {
+        Some((facets, rest))
+    } else {
+        None
+    }
 }
 
 /// 拆 `/cmd args`。不是命令就返回 `(None, "")`。
@@ -1967,6 +2451,14 @@ fn split_command(text: &str) -> (Option<&str>, &str) {
 }
 
 /// `tgsearch bot` 入口。
+/// Run exactly the bot's search path without a token or any Telegram calls.
+pub fn search_check(q: &str) -> Result<Value, String> {
+    let api = std::env::var("TGSEARCH_BOT_API").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let search = Search::from_settings(&api, env_flag("TGSEARCH_BOT_SAFE", false));
+    let result = search.query(q, 0, &Facets::default(), 20)?;
+    serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
 pub fn run() -> Result<(), String> {
     let cfg = BotConfig::from_env()?;
     eprintln!(
@@ -2028,6 +2520,9 @@ mod tests {
         let terms = vec!["游戏".to_string()];
         // 纯文字帖：没有 fname，标题行就是高亮摘要
         let text_hit = Hit {
+            evidence: String::new(),
+            match_kind: "exact".into(),
+            source: "indexed".into(),
             channel: "-1001".into(),
             channel_title: "频道".into(),
             msg_id: 1,
@@ -2036,6 +2531,8 @@ mod tests {
             fname: "".into(),
             size_h: "".into(),
             category: "chat".into(),
+            kind: "".into(),
+            topic: "other".into(),
             date: Some(1_760_000_000),
             link: "https://t.me/a/1".into(),
         };
@@ -2190,18 +2687,29 @@ mod tests {
 
     #[test]
     fn parse_search_prefix_maps_cn_and_id() {
-        assert_eq!(
-            parse_search_prefix("+游戏 和平精英"),
-            Some(("game", "和平精英"))
-        );
-        assert_eq!(
-            parse_search_prefix("+视频 咒术回战"),
-            Some(("video", "咒术回战"))
-        );
-        assert_eq!(parse_search_prefix("+ebook 三体"), Some(("ebook", "三体")));
+        let f = parse_search_prefix("+游戏 和平精英").unwrap();
+        assert_eq!((f.0.cat.as_str(), f.0.kind.as_str(), f.0.topic.as_str(), f.1), ("game", "", "", "和平精英"));
+        let f = parse_search_prefix("+视频 咒术回战").unwrap();
+        assert_eq!(f.0.cat, "video");
+        let f = parse_search_prefix("+ebook 三体").unwrap();
+        assert_eq!(f.0.cat, "ebook");
         assert_eq!(parse_search_prefix("+不存在 关键词"), None);
         assert_eq!(parse_search_prefix("和平精英"), None);
-        assert_eq!(parse_search_prefix("+游戏"), None);
+        // 只有前缀没有关键词：返回空 kw，由调用方提示用法
+        let (f, kw) = parse_search_prefix("+游戏").unwrap();
+        assert_eq!((f.cat.as_str(), kw), ("game", ""));
+    }
+
+    #[test]
+    fn parse_search_prefix_combines_kind_and_topic() {
+        let (f, kw) = parse_search_prefix("#视频 @辅助 王者荣耀").unwrap();
+        assert_eq!((f.kind.as_str(), f.topic.as_str(), kw), ("video", "game_tool", "王者荣耀"));
+        let (f, kw) = parse_search_prefix("#文件 @18+ cos").unwrap();
+        assert_eq!((f.kind.as_str(), f.topic.as_str(), kw), ("file", "adult", "cos"));
+        let (f, kw) = parse_search_prefix("+游戏 #图片 @素材 王者").unwrap();
+        assert_eq!((f.cat.as_str(), f.kind.as_str(), f.topic.as_str(), kw), ("game", "image", "game_asset", "王者"));
+        // 未知前缀不吞词：整段当搜索词
+        assert_eq!(parse_search_prefix("#不存在 王者"), None);
     }
 
     #[test]
@@ -2230,30 +2738,73 @@ mod tests {
 
     #[test]
     fn page_keyboard_omits_when_single_page() {
-        // 只有一页且无分类切换时，不该出现键盘
-        let kb = page_keyboard("游戏", 0, 6, 6, "");
-        // 第二行分类按钮仍在，所以不为 Null
+        let kb = page_keyboard("游戏", 0, 6, 6, &Facets::default());
         assert!(!kb.is_null());
-        // 但不应包含「下一页」
         let s = kb.to_string();
         assert!(!s.contains("下一页"));
+        assert!(s.contains("游戏素材"), "内容分类按钮始终存在");
     }
 
     #[test]
     fn page_keyboard_has_both_arrows_in_middle_page() {
-        let kb = page_keyboard("游戏", 1, 60, 6, "");
+        let kb = page_keyboard("游戏", 1, 60, 6, &Facets::default());
         let s = kb.to_string();
         assert!(s.contains("上一页"));
         assert!(s.contains("下一页"));
     }
 
     #[test]
-    fn page_keyboard_truncates_query_by_chars_not_bytes() {
-        // 中文按字节截断会产生半个字符，TG 直接 400
+    fn page_keyboard_keeps_facets_and_fits_callback_limit() {
         let long = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
-        let kb = page_keyboard(long, 0, 60, 6, "");
+        let facets = Facets::new("game", "video", "game_tool");
+        let kb = page_keyboard(long, 1, 60, 6, &facets);
         let s = kb.to_string();
-        // callback_data 不应包含替换字符
         assert!(!s.contains('\u{fffd}'));
+        // 翻页保留三个筛选维度
+        assert!(s.contains("n|0|g|v|t|"), "prev keeps facets: {s}");
+        assert!(s.contains("n|2|g|v|t|"), "next keeps facets: {s}");
+        // 切换类型保留 topic，切换内容保留 kind
+        assert!(s.contains("f|g|i|t|"), "kind switch keeps topic: {s}");
+        assert!(s.contains("f|g|v|s|"), "topic switch keeps kind: {s}");
+        assert!(s.contains("清除筛选"));
+        // 每个 callback_data 不超过 TG 的 64 字节上限
+        for row in kb["inline_keyboard"].as_array().unwrap() {
+            for btn in row.as_array().unwrap() {
+                let data = btn["callback_data"].as_str().unwrap();
+                assert!(data.len() <= 64, "callback_data too long: {data} ({} bytes)", data.len());
+            }
+        }
+    }
+
+    #[test]
+    fn callback_roundtrip_parses_facets_and_keeps_pipe_in_query() {
+        let facets = Facets::new("game", "image", "game_asset");
+        let kb = page_keyboard("a|b", 1, 60, 6, &facets);
+        let mut found = false;
+        for row in kb["inline_keyboard"].as_array().unwrap() {
+            for btn in row.as_array().unwrap() {
+                let data = btn["callback_data"].as_str().unwrap();
+                if data.starts_with("n|0|g|i|s|") {
+                    let Some(CbAction::Page { page, facets: f, qkey }) = parse_callback(data) else {
+                        panic!("parse failed: {data}");
+                    };
+                    assert_eq!(page, 0);
+                    assert_eq!(f, facets);
+                    assert_eq!(qkey, "a|b");
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "expected prev button");
+        // 旧格式回调仍兼容
+        let Some(CbAction::Page { page, facets: f, qkey }) = parse_callback("p|2|game|abc") else {
+            panic!("legacy p parse failed");
+        };
+        assert_eq!((page, f.cat.as_str(), f.kind.as_str(), f.topic.as_str(), qkey.as_str()), (2, "game", "", "", "abc"));
+        let Some(CbAction::Page { page, facets: f, qkey }) = parse_callback("c|video|abc") else {
+            panic!("legacy c parse failed");
+        };
+        assert_eq!((page, f.cat.as_str(), qkey.as_str()), (0, "video", "abc"));
+        assert_eq!(parse_callback("ch|0|x"), None);
     }
 }

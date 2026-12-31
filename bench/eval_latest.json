@@ -1,0 +1,183 @@
+{
+  "timestamp": "2027-01-01T01:53:02+08:00",
+  "base": "http://127.0.0.1:8080",
+  "cases": 17,
+  "hit_rate": 1.0,
+  "local_hit_rate": 0.882,
+  "zero_hit_rate": 0.0,
+  "p50_ms": 71.3,
+  "p95_ms": 500.3,
+  "results": [
+    {
+      "group": "exact_cjk",
+      "query": "三体",
+      "total": 19,
+      "ms": 81.5,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_cjk",
+      "query": "王者荣耀",
+      "total": 206,
+      "ms": 53.9,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_cjk",
+      "query": "电影",
+      "total": 711,
+      "ms": 164.0,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_cjk",
+      "query": "明日方舟",
+      "total": 201,
+      "ms": 154.7,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_cjk",
+      "query": "碧蓝档案",
+      "total": 221,
+      "ms": 111.7,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_en",
+      "query": "blender",
+      "total": 114,
+      "ms": 71.3,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_en",
+      "query": "python",
+      "total": 123,
+      "ms": 55.8,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "exact_en",
+      "query": "euphoria",
+      "total": 30,
+      "ms": 67.5,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "mixed",
+      "query": "blender 3d",
+      "total": 20,
+      "ms": 54.3,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "mixed",
+      "query": "王者荣耀 3D 模型",
+      "total": 6,
+      "ms": 27.2,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "alias",
+      "query": "虚拟终点",
+      "total": 26,
+      "ms": 32.3,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "alias",
+      "query": "十二神器",
+      "total": 8,
+      "ms": 88.3,
+      "sources": [
+        "indexed",
+        "public"
+      ],
+      "ok": true
+    },
+    {
+      "group": "alias",
+      "query": "死馆",
+      "total": 4,
+      "ms": 37.7,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "typo",
+      "query": "eurphoria",
+      "total": 26,
+      "ms": 85.2,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "typo",
+      "query": "死官",
+      "total": 20,
+      "ms": 20.2,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "fallback_cold",
+      "query": "自然之需",
+      "total": 5,
+      "ms": 500.3,
+      "sources": [
+        "web"
+      ],
+      "ok": true
+    },
+    {
+      "group": "fallback_cold",
+      "query": "blender 王者模型",
+      "total": 5,
+      "ms": 445.3,
+      "sources": [
+        "web"
+      ],
+      "ok": true
+    }
+  ]
+}

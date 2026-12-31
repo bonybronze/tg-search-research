@@ -20,3 +20,6 @@ bot-data/
 # 行为统计与公开目录的运行时落盘（不入库）
 behavior.json
 directory.json
+semantic.json
+public_posts.json
+catalog.json

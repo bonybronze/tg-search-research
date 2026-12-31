@@ -36,16 +36,17 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{Connection, OpenFlags, Row};
 use serde::{Deserialize, Serialize};
-use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, Occur, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value};
 use tantivy::tokenizer::{LowerCaser, NgramTokenizer, TextAnalyzer, TokenizerManager};
-use tantivy::{doc, Index, IndexWriter, Term};
+use tantivy::{doc, Index, IndexWriter};
 use tokio::sync::RwLock;
 
 mod behavior;
 mod bot;
+mod webhook;
 mod cli;
+mod facets;
+mod hybrid;
 
 // ============================================================================
 // 分词：索引侧与查询侧必须同一套（实现全部在 lilyco-search）
@@ -104,6 +105,7 @@ struct Engine {
     /// 公开频道目录（`directory.json` sidecar）：从消息里的 t.me 链接解析的
     /// 公开元数据（标题/用户名/人数/简介），不索引消息，只用于「频道目录」。
     directory: Vec<DirChannel>,
+    hybrid: hybrid::Hybrid,
 }
 
 /// 公开频道目录条目（只存公开元数据）。
@@ -441,8 +443,10 @@ fn walk_dir(p: &Path) -> anyhow::Result<u64> {
 // 查询
 // ============================================================================
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct Hit {
+    match_kind: &'static str,
+    source: &'static str,
     channel: String,
     channel_title: String,
     channel_username: String,
@@ -455,15 +459,31 @@ struct Hit {
     mime: String,
     mime_class: String,
     category: String,
+    /// 结果类型（载体）：video / image / file / 空
+    kind: String,
+    /// 内容分类：game_tool / adult / game_asset / other
+    topic: String,
     date: Option<i64>,
     duration: Option<i64>,
     width: Option<i64>,
     height: Option<i64>,
     tags: Vec<String>,
     score: f64,
+    #[serde(default)]
+    clicks: f64,
+    #[serde(default)]
+    pagerank: f64,
     link: String,
     link_app: String,
     thumb: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SortOption {
+    value: &'static str,
+    label: &'static str,
+    active: bool,
+    count: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -475,6 +495,12 @@ struct SearchResp {
     total: usize,
     recall: usize,
     ms: f64,
+    #[serde(default)]
+    sort: String,
+    #[serde(default)]
+    sort_options: Vec<SortOption>,
+    #[serde(default)]
+    related_queries: Vec<String>,
     terms: Vec<String>,
     hits: Vec<Hit>,
 }
@@ -487,12 +513,23 @@ struct SearchQ {
     /// 分类筛选：game / software / video / image / ebook / music / news / chat
     #[serde(default)]
     cat: String,
+    /// 结果类型（载体）：video / image / file（也接受 视频/图片/文件）
+    #[serde(default)]
+    kind: String,
+    /// 内容分类：adult / game_asset / game_tool（也接受 18+/游戏素材/游戏辅助）
+    #[serde(default)]
+    topic: String,
     /// 只要文件（排除纯文本）
     #[serde(default)]
     file: bool,
     /// 最小体积（字节）
     #[serde(default)]
     min_size: i64,
+    #[serde(default)]
+    safe: bool,
+    /// 排序：relevance（默认）/ pagerank / clicks / newest / popular
+    #[serde(default)]
+    sort: String,
     /// 每页条数（默认 20；机器人用 6 条一页更省消息高度）
     #[serde(default = "default_limit")]
     limit: usize,
@@ -505,109 +542,114 @@ fn default_limit() -> usize {
 const PAGE: usize = 20;
 const RECALL: usize = 200;
 
+#[derive(Default)]
+struct Filters<'a> {
+    cat: &'a str,
+    kind: &'a str,
+    topic: &'a str,
+    only_file: bool,
+    min_size: i64,
+    safe: bool,
+    sort: &'a str,
+}
+
+fn normalize_sort(s: &str) -> &'static str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pagerank" | "pr" | "rank" => "pagerank",
+        "clicks" | "click" | "hot_clicks" => "clicks",
+        "newest" | "new" | "date" | "time" => "newest",
+        "popular" | "views" | "pop" => "popular",
+        _ => "relevance",
+    }
+}
+
+fn build_sort_options(active: &str, query_clicks: f64, total_clicks: f64) -> Vec<SortOption> {
+    let q_clk = query_clicks.round() as u64;
+    let t_clk = total_clicks.round() as u64;
+    let mut opts = vec![
+        SortOption {
+            value: "relevance",
+            label: "综合(含PageRank)",
+            active: active == "relevance",
+            count: q_clk,
+        },
+        SortOption {
+            value: "pagerank",
+            label: "PageRank 权重",
+            active: active == "pagerank",
+            count: t_clk,
+        },
+        SortOption {
+            value: "clicks",
+            label: "点击最多",
+            active: active == "clicks",
+            count: q_clk,
+        },
+        SortOption {
+            value: "newest",
+            label: "最新发布",
+            active: active == "newest",
+            count: 0,
+        },
+        SortOption {
+            value: "popular",
+            label: "热度最高",
+            active: active == "popular",
+            count: 0,
+        },
+    ];
+    // 当本查询已经积累真实点击时，自动把「点击最多」和「PageRank 权重」往前排。
+    if q_clk > 0 {
+        opts.sort_by_key(|o| match o.value {
+            "pagerank" => 0,
+            "clicks" => 1,
+            "relevance" => 2,
+            "newest" => 3,
+            _ => 4,
+        });
+    }
+    opts
+}
+
+fn is_adult_category(cat: &str) -> bool {
+    cat == "adult" || cat.ends_with("_adult")
+}
+
 fn search_body(
     engine: &Engine,
     q: &str,
     page: u32,
-    cat: &str,
-    only_file: bool,
-    min_size: i64,
+    filters: Filters<'_>,
     limit: usize,
 ) -> anyhow::Result<SearchResp> {
+    let Filters {
+        cat,
+        kind,
+        topic,
+        only_file,
+        min_size,
+        safe,
+        sort,
+    } = filters;
+    let sort_mode = normalize_sort(sort);
+    let kind_want = facets::normalize_kind(kind);
+    let topic_want = facets::normalize_topic(topic);
     let t0 = std::time::Instant::now();
     let limit = limit.clamp(1, 50);
-    // 查询计划由内核给出：单字 Must（保证每个字都出现）+ 双字 Should（奖励相邻）。
-    //
-    // 之前的写法是「所有 gram 全部 Must」——那等价于逐字短语匹配，
-    // 「日本写真」在 3.7 万条真实数据里只召回 1 条（因为「本写」是跨词组合，
-    // 文档里并不存在）。分档后同一查询召回 14 条，且零漏检。
-    let plan = lilyco_search::query_plan(q, lilyco_search::MatchMode::Relaxed);
-    if plan.is_empty() {
-        return Ok(SearchResp {
-            query: q.to_string(),
-            page,
-            page_size: limit.clamp(1, 50),
-            total: 0,
-            recall: 0,
-            ms: 0.0,
-            terms: vec![],
-            hits: vec![],
-        });
+    anyhow::ensure!(q.chars().count() <= 64, "搜索词最长 64 字");
+    let mut phrases = engine.hybrid.expand(q);
+    if safe {
+        phrases.retain(|p| !p.catalog_adult);
     }
-    let terms = plan.all_terms();
-
+    let terms: Vec<_> = phrases.iter().map(|p| p.text.clone()).collect();
     let searcher = engine.searcher.blocking_read();
-    let mk = |field: Field, t: &String| {
-        Box::new(TermQuery::new(
-            Term::from_field_text(field, t),
-            IndexRecordOption::WithFreqs,
-        )) as Box<dyn tantivy::query::Query>
-    };
-
-    // 打分主体：任意字段命中即计入（双字 + 单字都参与打分）
-    let mut scored_clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
-    for t in &plan.should {
-        scored_clauses.push((Occur::Should, mk(engine.fields.body, t)));
-        scored_clauses.push((Occur::Should, mk(engine.fields.fname, t)));
-    }
-    for t in &plan.must {
-        scored_clauses.push((Occur::Should, mk(engine.fields.body, t)));
-        scored_clauses.push((Occur::Should, mk(engine.fields.fname, t)));
-    }
-
-    // 每个单字必须在**任一**字段出现（文档级，不要求同一字段）
-    let any_field = |t: &String| -> Box<dyn tantivy::query::Query> {
-        Box::new(BooleanQuery::new(vec![
-            (Occur::Should, mk(engine.fields.body, t)),
-            (Occur::Should, mk(engine.fields.fname, t)),
-        ]))
-    };
-    let mut any = vec![(
-        Occur::Must,
-        Box::new(BooleanQuery::new(scored_clauses)) as Box<dyn tantivy::query::Query>,
-    )];
-    for t in &plan.must {
-        any.push((Occur::Must, any_field(t)));
-    }
-    // 至少命中一个双字：挡掉「泄露/任何/公务/出入」这种四个字散落在一篇
-    // 无关文章里造成的误召回（实测第 2–5 名曾是军事新闻）。
-    if !plan.should.is_empty() {
-        let mut bi: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
-        for t in &plan.should {
-            bi.push((Occur::Should, any_field(t)));
-        }
-        any.push((Occur::Must, Box::new(BooleanQuery::new(bi))));
-    }
-    let any = BooleanQuery::new(any);
-
     let t_search = std::time::Instant::now();
-    let top = searcher.search(&any, &TopDocs::with_limit(RECALL))?;
+    let top = hybrid::recall(&searcher, engine.fields, &phrases)?;
     let d_search = t_search.elapsed();
-    let recall = top.len();
-    if top.is_empty() {
-        return Ok(SearchResp {
-            query: q.to_string(),
-            page,
-            page_size: limit.clamp(1, 50),
-            total: 0,
-            recall: 0,
-            ms: (t0.elapsed().as_secs_f64() * 1000.0),
-            terms,
-            hits: vec![],
-        });
-    }
-
+    let mut recall = top.len();
     let t_meta = std::time::Instant::now();
 
-    // ---- 从 fast field 直接读出排序信号，不回 SQLite ----
-    //
-    // 之前是「Tantivy 拿 key → SQLite 回表 200 行」，在 SD 卡上这一步要
-    // 8-16ms（占总耗时 70%）。这些字段全是定长数值，本来就可以进 fast field，
-    // 随 `doc()` 一起读出来，零额外 IO。
-    //
-    // 仍保留 meta_map 是为了「候选集合」——正文（exact 匹配要用）和展示
-    // 字段（file_name/mime/size_h）还得从 SQLite 取，但只取真正进终选的
-    // 那几十条，而不是全部 200 条。
+    // 数值信号仍走 fast fields，正文只在过滤后批量读取。
     let mut keys: Vec<(u32, i64, f64)> = Vec::with_capacity(top.len());
     let mut fast: HashMap<(u32, i64), FastMeta> = HashMap::with_capacity(top.len());
     // 批量 fast field 读取器：每个 segment 的列只查一次。
@@ -653,7 +695,7 @@ fn search_body(
         keys.push((ci, mid, *score as f64));
     }
 
-    let conn = engine.db.lock().unwrap();
+    drop(searcher);
     let d_meta = t_meta.elapsed();
     let t_rank = std::time::Instant::now();
 
@@ -673,7 +715,11 @@ fn search_body(
     let max_bm25 = keys.iter().map(|(_, _, s)| *s).fold(0.0f64, f64::max);
 
     let beh = engine.beh();
-    let mut scored: Vec<(f64, u32, i64, f64)> = Vec::with_capacity(keys.len());
+    let related_queries = beh.related_queries(q, 6, now);
+    let total_clicks = beh.total_clicks(now);
+    let mut query_clicks_sum = 0.0f64;
+    let mut sig_map: HashMap<(u32, i64), (f64, f64, i64, f64)> = HashMap::with_capacity(keys.len());
+    let mut candidates = Vec::with_capacity(keys.len());
     for (ci, mid, bm25) in &keys {
         let Some(f) = fast.get(&(*ci, *mid)) else {
             continue;
@@ -683,6 +729,13 @@ fn search_body(
             if f.cat != want {
                 continue;
             }
+        }
+        if safe
+            && CATS
+                .get(f.cat as usize)
+                .is_some_and(|cat| is_adult_category(cat))
+        {
+            continue;
         }
         if only_file && f.size <= 0 {
             continue;
@@ -695,38 +748,25 @@ fn search_body(
         } else {
             0.0
         };
-        let b = beh.score(q, &engine.channels[*ci as usize].cid, *mid, now);
-        let s = rerank(&bm25_norm, f, q, now, b);
-        scored.push((s, *ci, *mid, *bm25));
+        let cid = &engine.channels[*ci as usize].cid;
+        let b = beh.score(q, cid, *mid, now);
+        let pr = beh.pagerank_score(q, cid, *mid, now);
+        let clk = beh.clicks(q, cid, *mid, now);
+        let pop = ((1 + f.views.max(0)) as f64)
+            + ((1 + f.forwards.max(0)) as f64) * 3.0
+            + ((1 + f.reactions.max(0)) as f64) * 2.0;
+        query_clicks_sum += clk;
+        sig_map.insert((*ci, *mid), (clk, pr, f.date_ts, pop));
+        let s = rerank(&bm25_norm, f, q, now, b, pr);
+        candidates.push((s, *ci, *mid));
     }
 
     drop(beh);
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    // 尾部截断：低于最高分 15% 的丢掉，避免 ngram 的碎命中占满页面。
-    //
-    // ⚠️ 这里**不能**再加 `.max(1.0)` 这类绝对下限：分数的量级取决于
-    // `rerank` 的输入口径。BM25 归一化到 0..1 后，融合总分只有 0–5，
-    // 一个 `max(1.0)` 会把绝大多数结果直接砍掉（实测导致 total=0、hits 全空）。
-    // 下限必须是**相对**的（相对当前查询的最高分），才不受量级影响。
-    let cut = scored.first().map(|(s, ..)| s * 0.15).unwrap_or(0.0);
-    scored.retain(|(s, ..)| *s >= cut);
-
-    let total = scored.len();
-    let start = (page as usize) * limit;
-    let mut page_rows: Vec<(f64, u32, i64)> = scored
-        .iter()
-        .skip(start)
-        .take(limit)
-        .map(|(s, ci, mid, _)| (*s, *ci, *mid))
-        .collect();
-
-    // ---- 只给最终这一页（20 条）回表取展示字段 ----
-    //
-    // 这是整个查询里唯一碰 SQLite 的地方，20 行 vs 原来 200 行，IO 降一个数量级。
-    let mut meta_map: HashMap<(u32, i64), MsgMeta> = HashMap::with_capacity(page_rows.len());
-    if !page_rows.is_empty() {
-        let ph = vec!["(?,?)"; page_rows.len()].join(",");
+    // 在分页前验证候选正文；否则小页（Bot 每页 6 条）会漏掉后面的精确短语。
+    let conn = engine.db.lock().unwrap();
+    let mut meta_map: HashMap<(u32, i64), MsgMeta> = HashMap::with_capacity(candidates.len());
+    if !candidates.is_empty() {
+        let ph = vec!["(?,?)"; candidates.len()].join(",");
         let sql = format!(
             // 注意：不回取 views/forwards/reactions/txt_len——四者只用于排序，
             // 已在 fast field 里读过。回表只为「展示」取字段，列越少 IO 越少。
@@ -734,8 +774,8 @@ fn search_body(
                     category, duration, width, height \
              FROM messages WHERE (channel, id) IN (VALUES {ph})"
         );
-        let mut flat: Vec<rusqlite::types::Value> = Vec::with_capacity(page_rows.len() * 2);
-        for (_, ci, mid) in &page_rows {
+        let mut flat: Vec<rusqlite::types::Value> = Vec::with_capacity(candidates.len() * 2);
+        for (_, ci, mid) in &candidates {
             flat.push(engine.channels[*ci as usize].cid.clone().into());
             flat.push((*mid).into());
         }
@@ -755,30 +795,130 @@ fn search_body(
             }
         }
     }
-    // ---- 正文精确匹配补正 ----
-    //
-    // fast field 里没有正文（存正文会让索引膨胀 5 倍）。但 ngram 必然产生
-    // 误召回：「1.2.3」会召回「1.34.12.2」。文件名精确匹配已在 rerank 里处理，
-    // 正文的精确匹配在这里补：只对本页 20 条算，成本可忽略。
-    //
-    // 注意顺序：先按 fast-field 分排序取前 20，再补精确分。若精确分能改变
-    // 前 20 的成员，说明第 20 名和第 21 名差距极小——此时补正只影响排序不影响召回，
-    // 这是可接受的近似（实测 200 条召回的分数跨度远大于精确分能翻转的幅度）。
-    let qn_all: String = q.chars().filter(|c| !c.is_whitespace()).collect();
-    let ql_all = qn_all.to_lowercase();
-    if !ql_all.is_empty() {
-        for (s, ci, mid) in page_rows.iter_mut() {
-            if let Some(m) = meta_map.get(&(*ci, *mid)) {
-                let body_l = m.text.to_lowercase().replace(' ', "");
-                let fname_l = m.file_name.to_lowercase().replace(' ', "");
-                if !fname_l.contains(&ql_all) && body_l.contains(&ql_all) {
-                    *s += 4.0 * 0.7; // 正文命中，权重略低于文件名
-                }
+    drop(conn);
+    // 没有正文的候选不占页。外部帖子不伪造文件、分类或私有频道 ID。
+    #[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+    enum RowId {
+        Local(u32, i64),
+        Public(usize),
+        Catalog(usize),
+    }
+    let mut ranked = Vec::new();
+    let mut matched_subjects = std::collections::HashSet::new();
+    let mut indexed_posts = std::collections::HashSet::new();
+    for (base, ci, mid) in candidates {
+        let Some(m) = meta_map.get(&(ci, mid)) else {
+            continue;
+        };
+        let text = m.text.to_lowercase();
+        let file = m.file_name.to_lowercase();
+        // 结果类型 × 内容分类：两维独立过滤（AND）。载体来自 mime_class/size，
+        // 语义由 text/file_name/category 判定；只影响筛选，不改库。
+        if let Some(want) = kind_want {
+            if facets::kind_of(&m.mime_class, m.size) != want {
+                continue;
             }
         }
-        page_rows.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(want) = topic_want {
+            if facets::classify_topic(&m.text, &m.file_name, &m.category) != want {
+                continue;
+            }
+        }
+        let username = &engine.channels[ci as usize].username;
+        // Do not widen retrieval into private sources using external aliases or tags.
+        let evidence_scope = if username.is_empty() {
+            &phrases[..phrases.len().min(1)]
+        } else {
+            &phrases
+        };
+        if let Some((kind, bonus, subject)) = hybrid::evidence(evidence_scope, &text, &file) {
+            matched_subjects.extend(subject);
+            indexed_posts.insert((username.to_ascii_lowercase(), mid));
+            let key = hybrid::fingerprint(&text, &file, m.size);
+            ranked.push((bonus + base, RowId::Local(ci, mid), kind, key));
+        }
     }
-
+    if !safe
+        && !only_file
+        && min_size <= 0
+        && kind_want.is_none()
+        && topic_want.is_none()
+        && (cat.is_empty() || cat == "other")
+    {
+        for (i, post) in engine.hybrid.posts.iter().enumerate() {
+            if indexed_posts.contains(&(post.username.to_ascii_lowercase(), post.id)) {
+                continue;
+            }
+            if let Some((kind, bonus, subject)) = post.matches(&phrases) {
+                matched_subjects.extend(subject);
+                recall += 1;
+                ranked.push((
+                    bonus,
+                    RowId::Public(i),
+                    kind,
+                    hybrid::fingerprint(&post.normalized, "", None),
+                ));
+            }
+        }
+    }
+    let catalog = engine.hybrid.catalog_matches(q);
+    if !only_file && min_size <= 0 && kind_want.is_none() && topic_want.is_none() {
+        let mut seen = std::collections::HashSet::new();
+        for (i, subject) in catalog.iter().enumerate() {
+            if matched_subjects.contains(&subject.id) || !seen.insert(subject.id) {
+                continue;
+            }
+            let category = subject.category();
+            if (!cat.is_empty() && category != cat) || (safe && is_adult_category(category)) {
+                continue;
+            }
+            recall += 1;
+            ranked.push((1.0, RowId::Catalog(i), "catalog", String::new()));
+        }
+    }
+    ranked.sort_by(|a, b| {
+        let key_of = |row: &(f64, RowId, &'static str, String)| -> (f64, f64, f64) {
+            match row.1 {
+                RowId::Local(ci, mid) => {
+                    let &(clk, pr, ts, pop) = sig_map.get(&(ci, mid)).unwrap_or(&(0.0, 0.0, 0, 0.0));
+                    match sort_mode {
+                        "pagerank" => (pr, clk, row.0),
+                        "clicks" => (clk, pr, row.0),
+                        "newest" => (ts as f64, pr, row.0),
+                        "popular" => (pop, pr, row.0),
+                        _ => (row.0, pr, clk),
+                    }
+                }
+                RowId::Public(_) | RowId::Catalog(_) => match sort_mode {
+                    "pagerank" | "clicks" | "newest" | "popular" => (0.0, 0.0, row.0),
+                    _ => (row.0, 0.0, 0.0),
+                },
+            }
+        };
+        let ka = key_of(a);
+        let kb = key_of(b);
+        kb.0.total_cmp(&ka.0)
+            .then_with(|| kb.1.total_cmp(&ka.1))
+            .then_with(|| kb.2.total_cmp(&ka.2))
+            .then(a.1.cmp(&b.1))
+    });
+    let mut seen = std::collections::HashSet::new();
+    ranked.retain(|r| r.3.is_empty() || seen.insert(r.3.clone()));
+    let total = ranked.len();
+    let start = (page as usize).saturating_mul(limit);
+    let selected = ranked
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let page_rows: Vec<_> = selected
+        .iter()
+        .filter_map(|&(s, row, _, _)| match row {
+            RowId::Local(ci, mid) => Some((s, ci, mid)),
+            RowId::Public(_) | RowId::Catalog(_) => None,
+        })
+        .collect();
+    let conn = engine.db.lock().unwrap();
     let _d_rank = t_rank.elapsed();
 
     // 标签也批量取：一页 20 条，逐条查就是 20 次跨 FFI。
@@ -822,8 +962,20 @@ fn search_body(
         }
     }
 
-    let mut hits = Vec::with_capacity(page_rows.len());
-    for (s, ci, mid) in &page_rows {
+    drop(conn);
+    let mut hits = Vec::with_capacity(selected.len());
+    for (s, row, kind, _) in &selected {
+        let (ci, mid) = match row {
+            RowId::Public(i) => {
+                hits.push(engine.hybrid.posts[*i].hit(*s, kind));
+                continue;
+            }
+            RowId::Catalog(i) => {
+                hits.push(catalog[*i].hit());
+                continue;
+            }
+            RowId::Local(ci, mid) => (ci, mid),
+        };
         let Some(m) = meta_map.get(&(*ci, *mid)) else {
             continue;
         };
@@ -831,6 +983,8 @@ fn search_body(
         let tags: Vec<String> = tag_map.remove(&(*ci, *mid)).unwrap_or_default();
         let digits = ch.cid.trim_start_matches("-100");
         hits.push(Hit {
+            match_kind: kind,
+            source: "indexed",
             channel: ch.cid.clone(),
             channel_title: ch.title.clone(),
             channel_username: ch.username.clone(),
@@ -847,12 +1001,22 @@ fn search_body(
             mime: m.mime.clone(),
             mime_class: m.mime_class.clone(),
             category: m.category.clone(),
+            kind: facets::kind_of(&m.mime_class, m.size).to_string(),
+            topic: facets::classify_topic(&m.text, &m.file_name, &m.category).to_string(),
             date: m.date_ts,
             duration: m.duration,
             width: m.width,
             height: m.height,
             tags,
             score: (s * 100.0).round() / 100.0,
+            clicks: sig_map
+                .get(&(*ci, *mid))
+                .map(|x| (x.0 * 10.0).round() / 10.0)
+                .unwrap_or(0.0),
+            pagerank: sig_map
+                .get(&(*ci, *mid))
+                .map(|x| (x.1 * 1000.0).round() / 1000.0)
+                .unwrap_or(0.0),
             link: if ch.username.is_empty() {
                 format!("https://t.me/c/{}/{}", digits, mid)
             } else {
@@ -883,16 +1047,95 @@ fn search_body(
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }
+    let sort_options = build_sort_options(sort_mode, query_clicks_sum, total_clicks);
+    let mut final_total = total;
+    if total == 0 {
+        engine.beh().record_zero_hit(q, now);
+        if page == 0 && !q.trim().is_empty() {
+            let fb = run_web_fallback(q, limit.min(5));
+            if !fb.is_empty() {
+                final_total = fb.len();
+                hits = fb;
+            }
+        }
+    }
     Ok(SearchResp {
         query: q.to_string(),
         page,
         page_size: limit,
-        total,
+        total: final_total,
         recall,
         ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+        sort: sort_mode.to_string(),
+        sort_options,
+        related_queries,
         terms,
         hits,
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct WebFallbackItem {
+    title: String,
+    #[serde(default)]
+    body: String,
+    link: String,
+}
+
+/// 零命中时的轻量外网兜底：直连本机 `web_fallback.py`（cn.bing.com，0 VPS 带宽，1h 缓存）。
+fn run_web_fallback(q: &str, limit: usize) -> Vec<Hit> {
+    let script = std::env::var("TGSEARCH_WEB_FALLBACK_SCRIPT")
+        .unwrap_or_else(|_| "./web_fallback.py".to_string());
+    if !std::path::Path::new(&script).is_file() {
+        return Vec::new();
+    }
+    let Ok(out) = std::process::Command::new("python3")
+        .arg(&script)
+        .arg(q)
+        .arg(limit.to_string())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let Ok(items) = serde_json::from_slice::<Vec<WebFallbackItem>>(&out.stdout) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, it)| Hit {
+            match_kind: "web_fallback",
+            source: "web",
+            channel: "web_fallback".to_string(),
+            channel_title: "外网兜底 · Bing".to_string(),
+            channel_username: String::new(),
+            msg_id: (i as i64) + 1,
+            title: it.title,
+            body: it.body,
+            fname: String::new(),
+            size: None,
+            size_h: String::new(),
+            mime: String::new(),
+            mime_class: String::new(),
+            category: "web".to_string(),
+            kind: "web".to_string(),
+            topic: "other".to_string(),
+            date: None,
+            duration: None,
+            width: None,
+            height: None,
+            tags: vec!["外网兜底".to_string()],
+            score: 0.0,
+            clicks: 0.0,
+            pagerank: 0.0,
+            link: it.link,
+            link_app: String::new(),
+            thumb: None,
+        })
+        .collect()
 }
 
 /// 从 Tantivy fast field 读出的排序信号（不回 SQLite）。
@@ -966,7 +1209,7 @@ fn human_size(n: Option<i64>) -> String {
 /// 为什么：BM25 绝对值没有上界（实测同一索引里第一名可达 335），而这里
 /// 各项权重加起来约 5 分。直接相加会让新鲜度(0.6)/权威度(0.35)/热度(0.2)
 /// 相对 335 等于零——排序信号静默失效。归一化后各权重才真正有意义。
-fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64, behavior: f64) -> f64 {
+fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64, behavior: f64, pagerank: f64) -> f64 {
     let mut s = *bm25_norm;
 
     // 1. 文件名/正文精确子串（权重 4.0）
@@ -1026,10 +1269,12 @@ fn rerank(bm25_norm: &f64, f: &FastMeta, q: &str, now: i64, behavior: f64) -> f6
         s -= 0.8;
     }
 
-    // 7. 点击 / 停留行为（权重 0.6，见 behavior.rs）
+    // 7. 点击 / 停留行为（权重 1.2，见 behavior.rs）
     //    behavior ∈ 0..1；冷启动无行为恒为 0，不惩罚新内容。
-    //    这不是 LTR：仍是一个可解释的线性统计信号，公式写在 behavior.rs 顶部。
     s += behavior.clamp(0.0, 1.0) * behavior::BEHAVIOR_WEIGHT;
+
+    // 8. 个性化 PageRank（Query ↔ Doc ↔ Channel 三部图，权重 0.9）
+    s += pagerank.clamp(0.0, 1.0) * behavior::PAGERANK_WEIGHT;
 
     s.max(0.0)
 }
@@ -1058,6 +1303,9 @@ async fn handle_search(State(e): State<Arc<Engine>>, Query(q): Query<SearchQ>) -
             total: 0,
             recall: 0,
             ms: 0.0,
+            sort: "relevance".to_string(),
+            sort_options: build_sort_options("relevance", 0.0, e.beh().total_clicks(now_secs())),
+            related_queries: vec![],
             terms: vec![],
             hits: vec![],
         })
@@ -1071,7 +1319,21 @@ async fn handle_search(State(e): State<Arc<Engine>>, Query(q): Query<SearchQ>) -
     e.beh().record_query(&qtext, now_secs());
     let e2 = e.clone();
     let res = tokio::task::spawn_blocking(move || {
-        search_body(&e2, &qtext, q.page, &q.cat, q.file, q.min_size, q.limit)
+        search_body(
+            &e2,
+            &qtext,
+            q.page,
+            Filters {
+                cat: &q.cat,
+                kind: &q.kind,
+                topic: &q.topic,
+                only_file: q.file,
+                min_size: q.min_size,
+                safe: q.safe,
+                sort: &q.sort,
+            },
+            q.limit,
+        )
     })
     .await;
 
@@ -1124,32 +1386,33 @@ struct ChannelsQ {
     /// 频道名/用户名子串过滤（大小写不敏感）。空 = 全量清单。
     #[serde(default)]
     q: String,
+    page: Option<usize>,
+    limit: Option<usize>,
 }
 
 async fn handle_channels(State(e): State<Arc<Engine>>, Query(q): Query<ChannelsQ>) -> Response {
     #[derive(Serialize)]
-    struct Ch {
-        cid: String,
-        title: String,
-        username: String,
-        kind: String,
+    struct Ch<'a> {
+        cid: &'a str,
+        title: &'a str,
+        username: &'a str,
+        kind: &'a str,
         participants: i64,
         n_msgs: i64,
         indexed: bool,
         /// `joined` = 账号已加入（`channels` 表）；`directory` = 公开频道目录（仅公开元数据）
         source: &'static str,
-        about: String,
+        about: &'a str,
     }
-    let needle = q.q.trim().to_lowercase();
+    let phrases = e.hybrid.expand(q.q.trim());
     let hits = |title: &str, username: &str| -> bool {
-        needle.is_empty()
-            || title.to_lowercase().contains(&needle)
-            || username.to_lowercase().contains(&needle)
+        phrases.is_empty()
+            || hybrid::evidence(&phrases, &title.to_lowercase(), &username.to_lowercase()).is_some()
     };
     let indexed: std::collections::HashSet<&str> =
         e.channels.iter().map(|c| c.cid.as_str()).collect();
     let mut v: Vec<Ch> = Vec::new();
-    let mut have: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut have: std::collections::HashSet<&str> = std::collections::HashSet::new();
 
     // 1) 已加入的频道：读 SQLite channels 表（含 0 消息的受限频道）。
     //    索引侧车只含 n_msgs>0 的 200 个，会漏掉 9 个只有预览/受限的已加入频道。
@@ -1173,63 +1436,55 @@ async fn handle_channels(State(e): State<Arc<Engine>>, Query(q): Query<ChannelsQ
     };
     if !joined.is_empty() {
         for (cid, title, username, kind, participants, n_msgs) in &joined {
-            have.insert(cid.clone());
+            have.insert(cid);
             if hits(title, username) {
                 v.push(Ch {
-                    cid: cid.clone(),
-                    title: title.clone(),
-                    username: username.clone(),
-                    kind: kind.clone(),
+                    cid: cid,
+                    title: title,
+                    username: username,
+                    kind: kind,
                     participants: *participants,
                     n_msgs: *n_msgs,
                     indexed: indexed.contains(cid.as_str()) && *n_msgs > 0,
                     source: "joined",
-                    about: String::new(),
+                    about: "",
                 });
             }
         }
     } else {
         // DB 读不到时的兜底：退回索引侧车
         for c in &e.channels {
-            have.insert(c.cid.clone());
+            have.insert(&c.cid);
             if hits(&c.title, &c.username) {
                 v.push(Ch {
-                    cid: c.cid.clone(),
-                    title: c.title.clone(),
-                    username: c.username.clone(),
-                    kind: c.kind.clone(),
+                    cid: &c.cid,
+                    title: &c.title,
+                    username: &c.username,
+                    kind: &c.kind,
                     participants: c.participants,
                     n_msgs: c.n_msgs,
                     indexed: c.n_msgs > 0,
                     source: "joined",
-                    about: String::new(),
+                    about: "",
                 });
             }
         }
     }
     // 2) 公开频道目录（directory.json sidecar，只存公开元数据，不索引消息）
     for d in &e.directory {
-        let cid = if !d.cid.is_empty() {
-            d.cid.clone()
-        } else if !d.username.is_empty() {
-            format!("dir:{}", d.username.to_lowercase())
-        } else {
-            continue;
-        };
-        if have.contains(&cid) {
-            continue;
-        }
-        if hits(&d.title, &d.username) {
+        if !have.insert(&d.cid) { continue; }
+        let about = d.about.split_once(" · 2026-").map_or(d.about.as_str(), |x| x.0);
+        if hits(&d.title, &d.username) || hits(about, "") {
             v.push(Ch {
-                cid,
-                title: d.title.clone(),
-                username: d.username.clone(),
-                kind: d.kind.clone(),
+                cid: &d.cid,
+                title: &d.title,
+                username: &d.username,
+                kind: &d.kind,
                 participants: d.participants,
                 n_msgs: 0,
                 indexed: false,
                 source: "directory",
-                about: d.about.clone(),
+                about: &d.about,
             });
         }
     }
@@ -1237,8 +1492,17 @@ async fn handle_channels(State(e): State<Arc<Engine>>, Query(q): Query<ChannelsQ
     v.sort_by(|a, b| {
         (b.indexed, b.n_msgs > 0, b.participants)
             .cmp(&(a.indexed, a.n_msgs > 0, a.participants))
-            .then_with(|| a.username.cmp(&b.username))
+            .then_with(|| a.username.cmp(b.username))
+            .then_with(|| a.cid.cmp(b.cid))
     });
+    // Keep the unpaged array for legacy clients including the webhook bot.
+    if q.page.is_some() || q.limit.is_some() {
+        let limit = q.limit.unwrap_or(40).clamp(1, 100);
+        let page = q.page.unwrap_or(1).max(1);
+        let start = (page - 1).saturating_mul(limit).min(v.len());
+        let items = &v[start..(start + limit).min(v.len())];
+        return Json(serde_json::json!({"items":items,"total":v.len(),"page":page,"limit":limit})).into_response();
+    }
     Json(v).into_response()
 }
 
@@ -1257,7 +1521,16 @@ fn hot_body(engine: &Engine, page: u32, limit: usize, cat: &str) -> anyhow::Resu
     let mut order: Vec<(String, i64)> = Vec::new();
     let mut total_recall = 0usize;
     for seed in SEEDS {
-        let r = search_body(engine, seed, 0, cat, false, 0, limit)?;
+        let r = search_body(
+            engine,
+            seed,
+            0,
+            Filters {
+                cat,
+                ..Default::default()
+            },
+            limit,
+        )?;
         total_recall += r.recall;
         for h in r.hits {
             let k = (h.channel.clone(), h.msg_id);
@@ -1292,6 +1565,9 @@ fn hot_body(engine: &Engine, page: u32, limit: usize, cat: &str) -> anyhow::Resu
         total,
         recall: total_recall,
         ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+        sort: "relevance".to_string(),
+        sort_options: build_sort_options("relevance", 0.0, engine.beh().total_clicks(now_secs())),
+        related_queries: vec![],
         terms: vec![],
         hits,
     })
@@ -1394,14 +1670,40 @@ fn default_suggest() -> usize {
     8
 }
 
-/// 热门搜索推荐：优先真实搜索行为（30 天衰减），不足时用静态种子补齐。
+/// 读取自动更新的热点词与行业推荐 JSON（`hot_trends.json`，由定时任务直连国内热榜生成）。
+fn load_hot_trends() -> serde_json::Value {
+    let path = std::env::var("TGSEARCH_HOT_TRENDS_FILE")
+        .unwrap_or_else(|_| "./hot_trends.json".to_string());
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return serde_json::json!({"updated_at": null, "hot_queries": [], "industries": {}});
+    };
+    serde_json::from_str(&raw)
+        .unwrap_or_else(|_| serde_json::json!({"updated_at": null, "hot_queries": [], "industries": {}}))
+}
+
+/// 热门搜索推荐：优先真实搜索行为（30 天衰减），其次自动更新的热点词，不足时用静态种子补齐。
 async fn handle_suggest(State(e): State<Arc<Engine>>, Query(q): Query<SuggestQ>) -> Response {
     const FALLBACK: [&str; 8] = ["游戏", "破解", "APK", "视频", "写真", "VIP", "露出", "吃瓜"];
     let limit = q.limit.clamp(1, 20);
     let now = now_secs();
     let learned = e.beh().suggest(limit, now);
     let learned_n = learned.len();
+    let trends = load_hot_trends();
     let mut out = learned;
+    let mut trend_n = 0usize;
+    if let Some(arr) = trends.get("hot_queries").and_then(|v| v.as_array()) {
+        for item in arr {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(s) = item.as_str() {
+                if !s.is_empty() && !out.iter().any(|x| x == s) {
+                    out.push(s.to_string());
+                    trend_n += 1;
+                }
+            }
+        }
+    }
     for f in FALLBACK {
         if out.len() >= limit {
             break;
@@ -1413,9 +1715,16 @@ async fn handle_suggest(State(e): State<Arc<Engine>>, Query(q): Query<SuggestQ>)
     Json(serde_json::json!({
         "queries": out,
         "learned": learned_n,
-        "source": if learned_n > 0 { "behavior" } else { "default" },
+        "trending": trend_n,
+        "source": if learned_n > 0 { "behavior+trends" } else if trend_n > 0 { "trends" } else { "default" },
+        "updated_at": trends.get("updated_at").cloned().unwrap_or(serde_json::Value::Null),
     }))
     .into_response()
+}
+
+/// 自动更新的热点词与行业推荐榜单。
+async fn handle_hot_trends() -> Response {
+    Json(load_hot_trends()).into_response()
 }
 
 /// 行为看板：曝光/点击/CTR/平均点击前停留、停留满意率、热门查询、点击前列文档。
@@ -1424,11 +1733,54 @@ async fn handle_insights(State(e): State<Arc<Engine>>) -> Response {
     Json(e.beh().summary(now)).into_response()
 }
 
+/// 匿名去重日活（DAU / WAU / MAU，按 UTC+8 自然日，仅存哈希截断值）。
+async fn handle_dau(State(e): State<Arc<Engine>>) -> Response {
+    let now = now_secs();
+    Json(e.beh().dau_summary(now)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ClickQ {
+    q: String,
+    #[serde(default)]
+    sid: String,
+    channel: String,
+    msg_id: i64,
+    #[serde(default)]
+    pos: u32,
+    #[serde(default)]
+    dwell_ms: u64,
+}
+
+/// 轻量 GET 点击记账接口（方便 Telegram Bot 按钮 / 网页链接直接上报点击并实时刷新 PageRank）。
+async fn handle_click(State(e): State<Arc<Engine>>, Query(cq): Query<ClickQ>) -> Response {
+    let now = now_secs();
+    let mut b = e.beh();
+    let ok = b.record_click(
+        &cq.q,
+        &cq.sid,
+        &cq.channel,
+        cq.msg_id,
+        cq.pos,
+        cq.dwell_ms,
+        now,
+    );
+    let clicks = b.clicks(&cq.q, &cq.channel, cq.msg_id, now);
+    let pr = b.pagerank_score(&cq.q, &cq.channel, cq.msg_id, now);
+    Json(serde_json::json!({
+        "ok": ok,
+        "clicks": (clicks * 10.0).round() / 10.0,
+        "pagerank": (pr * 1000.0).round() / 1000.0,
+    }))
+    .into_response()
+}
+
 async fn handle_health(State(e): State<Arc<Engine>>) -> Response {
     Json(serde_json::json!({
         "ok": true,
+        "hybrid": e.hybrid.status(),
         "channels": e.channels.len(),
-        "engine": "tantivy 0.22 (ngram 1-2, bm25 + 9-signal rerank + click/dwell behavior)",
+        "engine": "tantivy 0.22 + multilingual hybrid retrieval",
     }))
     .into_response()
 }
@@ -1489,7 +1841,7 @@ async fn handle_llms() -> Response {
     let text = "# tgsearch\n\n\
         本地 Telegram 频道资源搜索。Rust + tantivy，中文 1/2-gram 全文检索。\n\n\
         ## 接口\n\n\
-        - `GET /api/search?q=关键词&page=0&cat=game&file=1&min_size=1048576&limit=20`\n\
+        - `GET /api/search?q=关键词&page=0&cat=game&kind=video&topic=game_tool&file=1&min_size=1048576&limit=20`\n\
         - `GET /api/stats` 索引统计\n\
         - `GET /api/channels?q=关键词` 已索引频道清单（q 为空给全量）\n        - `GET /api/hot?cat=game&limit=20` 热门资源（高频词检索 + 精排）\n\
         - `POST /api/events` 匿名行为上报（`imp` 曝光 / `click` 点击 / `stay` 停留）\n\
@@ -1531,6 +1883,8 @@ async fn handle_agent() -> Response {
                     "q": "关键词（中文单字/两字词/ASCII 片段/文件名）",
                     "page": "页码，从 0 开始",
                     "cat": "分类筛选：game/software/video/image/ebook/music/news/chat/adult/archive",
+                    "kind": "结果类型（载体）：video/image/file（也接受 视频/图片/文件）",
+                    "topic": "内容分类：adult/game_asset/game_tool（也接受 18+/游戏素材/游戏辅助）",
                     "file": "只要带文件的消息",
                     "min_size": "最小体积（字节）",
                     "limit": "每页条数，1..=50，默认 20（机器人用 6）"
@@ -1562,6 +1916,8 @@ async fn handle_openapi() -> Response {
                 {"name": "q", "in": "query", "required": true, "schema": {"type": "string"}},
                 {"name": "page", "in": "query", "schema": {"type": "integer", "default": 0}},
                 {"name": "cat", "in": "query", "schema": {"type": "string"}},
+                {"name": "kind", "in": "query", "schema": {"type": "string", "enum": ["video", "image", "file"]}},
+                {"name": "topic", "in": "query", "schema": {"type": "string", "enum": ["adult", "game_asset", "game_tool"]}},
                 {"name": "file", "in": "query", "schema": {"type": "boolean"}},
                 {"name": "min_size", "in": "query", "schema": {"type": "integer"}},
                 {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20, "minimum": 1, "maximum": 50}}
@@ -1710,6 +2066,7 @@ fn open_engine(db: &Path, index_dir: &Path) -> anyhow::Result<Engine> {
         searcher: RwLock::new(searcher),
         behavior: Mutex::new(behavior),
         directory,
+        hybrid: hybrid::Hybrid::load(&root),
     })
 }
 
@@ -1762,11 +2119,11 @@ fn main() -> anyhow::Result<()> {
                 engine.channels.len()
             );
 
-            // 行为库周期落盘（10 秒），只写脏数据，原子 rename。
+            // 行为库周期落盘（3 秒），只写脏数据，原子 rename。
             {
                 let e2 = engine.clone();
                 std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_secs(3));
                     let mut b = e2.beh();
                     if b.is_dirty() {
                         let p = e2.behavior_path();
@@ -1860,7 +2217,7 @@ fn main() -> anyhow::Result<()> {
                         "网盘",
                         "节点",
                     ] {
-                        let _ = search_body(&e2, q, 0, "", false, 0, PAGE);
+                        let _ = search_body(&e2, q, 0, Filters::default(), PAGE);
                     }
                     eprintln!(
                         "tgsearch: 预热完成（顺序读 {} 个文件 {:.0}ms，词表 {:.0}ms）",
@@ -1883,8 +2240,11 @@ fn main() -> anyhow::Result<()> {
                     .route("/api/hot", get(handle_hot))
                     .route("/api/health", get(handle_health))
                     .route("/api/events", post(handle_event))
+                    .route("/api/click", get(handle_click))
                     .route("/api/suggest", get(handle_suggest))
+                    .route("/api/hot_trends", get(handle_hot_trends))
                     .route("/api/insights", get(handle_insights))
+                    .route("/api/dau", get(handle_dau))
                     .route("/llms.txt", get(handle_llms))
                     .route("/openapi.json", get(handle_openapi))
                     .route("/themes", get(handle_themes))
@@ -1915,6 +2275,13 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         "bot" => bot::run().map_err(|e| anyhow::anyhow!(e)),
+        "webhook" => webhook::run(),
+        "bot-search-check" => {
+            let q = std::env::args().nth(2).context("需要一个搜索词")?;
+            let result = bot::search_check(&q).map_err(|e| anyhow::anyhow!(e))?;
+            println!("{}", serde_json::to_string(&result)?);
+            Ok(())
+        }
         "--help" | "-h" | "help" => {
             println!(
                 "tgsearch — Telegram 频道全量元数据搜索\n\n\

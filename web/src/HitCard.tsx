@@ -4,7 +4,9 @@ import {
   catLabel,
   fmtDate,
   fmtDuration,
+  KIND_LABEL,
   MIME_LABEL,
+  TOPIC_LABEL,
   type Hit,
 } from "./api";
 
@@ -173,18 +175,26 @@ export const HitCard = memo(function HitCard({
   const delay = Math.min(index, 10) * 0.035;
   const title = hit.fname || hit.title || `消息 ${hit.msg_id}`;
   const isVideo = hit.mime_class === "video";
+  const matchLabel = ({
+    alias: "别名 / 译名",
+    topic: "主题成员",
+    semantic: "语义相关 · 非同义",
+    catalog: "作品目录 · 非 Telegram 帖子",
+  } as Record<string, string>)[hit.match_kind ?? ""];
+  const webLink = /^https:\/\//.test(hit.link_app);
 
   return (
     <a
       href={hit.link_app}
       onClick={(e) => {
         // 手机：tg:// 深链直接拉起 app；桌面/无法处理时 700ms 后回退 web 链接
-        e.preventDefault();
         try {
           onOpen?.();
         } catch {
           /* 埋点失败不能阻止打开 */
         }
+        if (webLink) return;
+        e.preventDefault();
         const t = window.setTimeout(() => {
           window.location.href = hit.link;
         }, 700);
@@ -211,6 +221,21 @@ export const HitCard = memo(function HitCard({
             >
               {catLabel(hit.category)}
             </span>
+            {hit.topic && TOPIC_LABEL[hit.topic] ? (
+              <span className="rounded-md bg-[var(--panel-2)] px-1.5 py-[1px] text-[10px] font-semibold text-[var(--accent-2)]">
+                {TOPIC_LABEL[hit.topic]}
+              </span>
+            ) : null}
+            {hit.kind && KIND_LABEL[hit.kind] ? (
+              <span className="text-[10px] text-[var(--ink-dim)]">
+                {KIND_LABEL[hit.kind]}
+              </span>
+            ) : null}
+            {matchLabel || hit.source === "public" ? (
+              <span className="text-[10px] text-[var(--ink-dim)]">
+                {[matchLabel, hit.source === "public" ? "公开预览" : null].filter(Boolean).join(" · ")}
+              </span>
+            ) : null}
             {isVideo && hit.width && hit.height ? (
               <span className="font-mono text-[9.5px] text-[var(--ink-faint)]">
                 {hit.width}×{hit.height}

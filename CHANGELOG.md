@@ -3,6 +3,30 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+搜索筛选与结果分类：把「载体」和「内容语义」拆成两个独立、可叠加的筛选维度。
+
+### Added
+
+- **后端两维筛选**：`GET /api/search` 新增 `kind`（`video`/`image`/`file`，按
+  `mime_class` + 文件体积派生）与 `topic`（`adult`/`game_asset`/`game_tool`，按正文/
+  文件名语义判定），可单独用也可 AND 组合；命中结果新增 `kind`/`topic` 字段。
+  实现见 `rust/src/facets.rs`（不改库、不重建索引，查询时本地过滤）。
+- **机器人**：`/search` 前缀可叠加 —— `+分类`（游戏/视频/软件…）、`#类型`（视频/图片/
+  文件）、`@内容`（辅助/素材/18+）；结果页新增「类型」「内容」两行按钮与「清除筛选」；
+  翻页、零结果、翻过头均保留筛选状态；回调编码改为 `f|...`（切筛选）/`n|...`（翻页），
+  兼容旧 `c|`/`p|` 回调。`/help` 与 `/search` 用法同步。
+- **Web**：筛选区新增「类型」「内容」两行 chip + 清除筛选，结果卡片显示内容分类与类型标签。
+- **CLI / 文档**：`tgsearch cli search --kind --topic`；OpenAPI、`/llms.txt`、
+  agent 自描述、README 同步。
+
+### Changed
+
+- 内容分类优先级：强辅助词 > 18+ 词 > 素材词 > 弱辅助词。素材包里的「无卡密/此辅助…」
+  不再抢成辅助；`category` 里的 `adult` 后缀不再作为 18+ 语义信号（库里大量时政/技术
+  长文被采集端归到该类）。
+
 ## [1.1.0] - 2026-12-15
 
 点击/停留行为信号（网站推荐式排序）+ 频道目录扩容。

@@ -1,4 +1,6 @@
 export interface Hit {
+  match_kind?: string;
+  source?: string;
   channel: string;
   channel_title: string;
   channel_username: string;
@@ -11,15 +13,28 @@ export interface Hit {
   mime: string;
   mime_class: string;
   category: string;
+  /** 结果类型（载体）：video / image / file / 空 */
+  kind?: string;
+  /** 内容分类：game_tool / adult / game_asset / other */
+  topic?: string;
   date: number | null;
   duration: number | null;
   width: number | null;
   height: number | null;
   tags: string[];
   score: number;
+  clicks?: number;
+  pagerank?: number;
   link: string;
   thumb: string | null;
   link_app: string;
+}
+
+export interface SortOption {
+  value: string;
+  label: string;
+  active: boolean;
+  count: number;
 }
 
 export interface SearchResp {
@@ -28,6 +43,9 @@ export interface SearchResp {
   total: number;
   recall: number;
   ms: number;
+  sort?: string;
+  sort_options?: SortOption[];
+  related_queries?: string[];
   terms: string[];
   hits: Hit[];
   error?: string;
@@ -59,7 +77,28 @@ export interface ChannelInfo {
 export interface SuggestResp {
   queries: string[];
   learned: number;
-  source: "behavior" | "default";
+  trending?: number;
+  source: "behavior" | "behavior+trends" | "trends" | "default";
+  updated_at?: string | null;
+}
+
+export interface HotTrendsResp {
+  updated_at: string | null;
+  hot_queries: string[];
+  industries: Record<string, string[]>;
+}
+
+export interface DauResp {
+  timezone: string;
+  today: string;
+  dau_today: number;
+  dau_today_tg: number;
+  dau_today_web: number;
+  wau_7d: number;
+  wau_7d_tg: number;
+  wau_7d_web: number;
+  mau_30d: number;
+  daily: { date: string; total: number; tg: number; web: number }[];
 }
 
 const BASE = "";
@@ -67,8 +106,11 @@ const BASE = "";
 export interface SearchOpts {
   page?: number;
   cat?: string;
+  kind?: string;
+  topic?: string;
   file?: boolean;
   minSize?: number;
+  sort?: string;
   signal?: AbortSignal;
 }
 
@@ -76,8 +118,11 @@ export async function search(q: string, opts: SearchOpts = {}): Promise<SearchRe
   const p = new URLSearchParams({ q });
   if (opts.page) p.set("page", String(opts.page));
   if (opts.cat) p.set("cat", opts.cat);
+  if (opts.kind) p.set("kind", opts.kind);
+  if (opts.topic) p.set("topic", opts.topic);
   if (opts.file) p.set("file", "1");
   if (opts.minSize) p.set("min_size", String(opts.minSize));
+  if (opts.sort) p.set("sort", opts.sort);
   const r = await fetch(`${BASE}/api/search?${p}`, { signal: opts.signal });
   if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
   return (await r.json()) as SearchResp;
@@ -89,19 +134,33 @@ export async function stats(): Promise<StatsResp> {
   return (await r.json()) as StatsResp;
 }
 
-/** 推荐搜索词：真实点击/搜索行为热的词优先，冷启动用种子兜底。 */
+/** 推荐搜索词：真实点击/搜索行为热的词优先，其次自动更新热点词，冷启动用种子兜底。 */
 export async function suggest(limit = 8): Promise<SuggestResp> {
   const r = await fetch(`${BASE}/api/suggest?limit=${limit}`);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return (await r.json()) as SuggestResp;
 }
 
-/** 频道目录：已加入频道 + 公开频道目录（元数据）。 */
-export async function channels(q = ""): Promise<ChannelInfo[]> {
-  const p = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
-  const r = await fetch(`${BASE}/api/channels${p}`);
+/** 自动更新的热点词与行业推荐榜单。 */
+export async function hotTrends(): Promise<HotTrendsResp> {
+  const r = await fetch(`${BASE}/api/hot_trends`);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return (await r.json()) as ChannelInfo[];
+  return (await r.json()) as HotTrendsResp;
+}
+
+/** 匿名去重日活（DAU / WAU / MAU，仅含哈希去重人数，无明文 ID）。 */
+export async function dau(): Promise<DauResp> {
+  const r = await fetch(`${BASE}/api/dau`);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()) as DauResp;
+}
+
+/** 频道目录：已加入频道 + 公开频道目录（元数据）。 */
+export async function channels(q: string, page: number, signal: AbortSignal) {
+  const p = new URLSearchParams({q: q.trim(), page: String(page), limit: '40'});
+  const r = await fetch(`${BASE}/api/channels?${p}`, {signal});
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return (await r.json()) as {items: ChannelInfo[]; total: number; limit: number};
 }
 
 /** 分类 → 中文名 + 强调色。分类是后端给的事实，前端只负责展示。 */
@@ -119,6 +178,35 @@ export const CAT_INFO: Record<string, { label: string; color: string }> = {
   adult: { label: "成人", color: "#e879f9" },
   archive: { label: "压缩包", color: "#a3a3a3" },
   other: { label: "其他", color: "#71717a" },
+};
+
+/** 结果类型（载体）筛选项 */
+export const KIND_OPTIONS: [string, string][] = [
+  ["", "全部类型"],
+  ["video", "视频"],
+  ["image", "图片"],
+  ["file", "文件"],
+];
+
+/** 内容分类（语义）筛选项 */
+export const TOPIC_OPTIONS: [string, string][] = [
+  ["", "全部内容"],
+  ["adult", "18+"],
+  ["game_asset", "游戏素材"],
+  ["game_tool", "游戏辅助"],
+];
+
+export const KIND_LABEL: Record<string, string> = {
+  video: "视频",
+  image: "图片",
+  file: "文件",
+};
+
+export const TOPIC_LABEL: Record<string, string> = {
+  adult: "18+",
+  game_asset: "游戏素材",
+  game_tool: "游戏辅助",
+  other: "",
 };
 
 export function catLabel(c: string): string {

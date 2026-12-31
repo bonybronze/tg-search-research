@@ -1,0 +1,53 @@
+# 每行一个概念；不把同类作品、系列成员或相似标签当作别名。
+十二神器|12神器|十二の神器|12の神器|twelve divine artifacts|twelve sacred treasures|twelve sacred artifacts
+终之空|終ノ空|素晴らしい日々|素晴日|美好的一天|wonderful everyday|subahibi|subarashiki hibi
+妹调教日记|妹調教日記|妹妹的调教手册|妹调|imouto
+沙耶之歌|沙耶の唄|saya no uta
+冲绳奴隶岛|沖縄スレイブアイランド
+女装山脉|女装山脈
+死馆|死館|shikan|濒死轮回的卿于馆中萌生的憎恶|死に逝く君、館に芽吹く憎悪
+谁杀死了知更鸟|誰が殺したコマドリを
+虚拟终点|euphoria|ユーフォリア
+虫爱少女|蟲愛ずる少女|extravaganza
+3days|3days 〜満ちてゆく刻の彼方で〜
+美好的一天|素晴らしき日々 〜不連続存在〜|wonderful everyday|subahibi
+视觉小说|視覺小說|visual novel|ビジュアルノベル|비주얼 노벨
+美少女游戏|美少女遊戲|美少女ゲーム|galgame|gal game|ギャルゲー
+角色扮演游戏|角色扮演遊戲|role playing game|rpg|ロールプレイングゲーム
+独立游戏|獨立遊戲|indie game|インディーゲーム
+游戏攻略|遊戲攻略|game walkthrough|ゲーム攻略
+游戏|遊戲|ゲーム|game|게임
+汉化|漢化|中文化|中国語化|chinese localization
+汉化补丁|漢化補丁|中文补丁|中文補丁|chinese patch|中国語パッチ
+简体中文|簡體中文|simplified chinese|簡体字中国語
+繁体中文|繁體中文|traditional chinese|繁体字中国語
+日语|日文|日語|日本語|japanese
+韩语|韓語|한국어|korean
+英语|英語|英文|english
+电子书|電子書|ebook|e-book|電子書籍|전자책
+漫画|漫畫|マンガ|まんが|manga|만화
+动画|動畫|アニメ|anime|애니메이션
+轻小说|輕小說|light novel|ライトノベル
+有声书|有聲書|audiobook|オーディオブック
+小说|小說|novel|小説|소설
+音乐|音樂|音楽|music|음악
+原声带|原聲帶|soundtrack|ost|サウンドトラック
+无损音乐|無損音樂|lossless music|ロスレス音楽
+电影|電影|映画|movie|film|영화
+电视剧|電視劇|tv series|ドラマ
+纪录片|紀錄片|documentary|ドキュメンタリー
+字幕|subtitles|자막
+壁纸|壁紙|wallpaper|wallpapers|배경화면
+摄影|攝影|photography|撮影
+图片|圖片|image|画像|이미지
+视频|視頻|video|動画|동영상
+软件|軟體|軟件|software|ソフトウェア|소프트웨어
+开源|開源|open source|オープンソース|오픈소스
+开源软件|開源軟體|open source software|オープンソースソフトウェア
+安卓|android|アンドロイド
+浏览器|瀏覽器|browser|ブラウザ
+翻译|翻譯|translation|翻訳|번역
+教程|教學|tutorial|チュートリアル
+人工智能|人工智慧|artificial intelligence|人工知能|인공지능
+机器学习|機器學習|machine learning|機械学習
+编程|程式設計|programming|プログラミング

@@ -48,9 +48,19 @@ use serde::{Deserialize, Serialize};
 
 /// 行为信号在最终精排分里的权重上限（behavior ∈ 0..1）。
 ///
-/// 0.6：和新鲜度（0.6）同量级，但远低于文件名精确命中（4.0）——行为可以
-/// 微调排序、帮冷启动内容让位，不能压过文本相关性本身。
-pub const BEHAVIOR_WEIGHT: f64 = 0.6;
+/// 1.2：与文件名精确命中（4.0）仍保持清晰分层，但足以让被持续点击、
+/// 停留更久的优质结果在相关候选中明显上浮。
+pub const BEHAVIOR_WEIGHT: f64 = 1.2;
+
+/// 个性化 PageRank（Query ↔ Doc ↔ Channel 三部图）在精排里的权重上限（∈ 0..1）。
+pub const PAGERANK_WEIGHT: f64 = 0.9;
+
+/// PageRank 阻尼因子（与 Google PageRank 标准一致）。
+const PR_DAMPING: f64 = 0.85;
+/// PageRank 幂迭代步数（小稀疏图 18 步已充分收敛）。
+const PR_ITERS: usize = 18;
+/// 停留时长在边权里的折算系数。
+const PR_DWELL_ALPHA: f64 = 0.35;
 
 /// 计数器时间衰减半衰期（天）。
 const HALF_LIFE_DAYS: f64 = 30.0;
@@ -166,6 +176,28 @@ struct Data {
     chans: HashMap<String, Counter>,
     #[serde(default)]
     queries: HashMap<String, QueryCounter>,
+    /// 零命中查询需求池（`norm_q -> (count, last_ts)`），供后续补抓/补词表。
+    #[serde(default)]
+    zero_hits: HashMap<String, (f64, i64)>,
+    /// 匿名去重日活（`YYYY-MM-DD` UTC+8 -> 去重哈希 token `"t:<12hex>"` / `"w:<12hex>"`，不落盘明文 ID）。
+    #[serde(default)]
+    dau: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// 个性化 PageRank 缓存（点击发生后立即失效，保证下次查询立刻生效）。
+#[derive(Debug, Default)]
+struct PrCache {
+    /// 全局图计算时间戳（仅用于 5 分钟自动衰减刷新）。
+    computed_at: i64,
+    /// 全局 Doc PageRank（已归一化到 0..1）。
+    global_doc: HashMap<String, f64>,
+    /// 全局 Channel PageRank（已归一化到 0..1）。
+    global_chan: HashMap<String, f64>,
+    /// 图节点数与边数（供 `/api/insights` 展示）。
+    nodes: usize,
+    edges: usize,
+    /// 最近查询的个性化 PageRank 结果（`norm_q -> (doc_scores, related_queries)`）。
+    per_query: HashMap<String, (HashMap<String, f64>, Vec<String>)>,
 }
 
 /// 行为统计表（进程内 + 周期快照）。所有入口都在 `Mutex` 下访问。
@@ -177,6 +209,8 @@ pub struct Behavior {
     recent: HashMap<String, i64>,
     /// `sid -> (窗口起点, 窗口内事件数)`，简单防刷，不落盘。
     rate: HashMap<String, (i64, u32)>,
+    /// PageRank 图缓存（不落盘）。
+    pr: std::cell::RefCell<PrCache>,
 }
 
 impl Behavior {
@@ -313,6 +347,7 @@ impl Behavior {
             any = true;
         }
         if any {
+            self.record_dau(sid, now);
             self.dirty = true;
         }
         any
@@ -363,7 +398,10 @@ impl Behavior {
         ch.clk += 1.0;
         ch.dwell_ms += dwell;
 
+        self.record_dau(sid, now);
         self.dirty = true;
+        // 任何新点击立即失效 PageRank 缓存，让下一次搜索立刻重排。
+        self.invalidate_pagerank();
         true
     }
 
@@ -387,6 +425,7 @@ impl Behavior {
         if clicked || ms >= 5_000.0 {
             qt.satisfied += 1.0;
         }
+        self.record_dau(sid, now);
         self.dirty = true;
         true
     }
@@ -394,13 +433,129 @@ impl Behavior {
     /// 记录查询热度（用于 `/api/suggest` 的「热门搜索」推荐）。
     pub fn record_query(&mut self, q: &str, now: i64) {
         let qn = norm_q(q);
-        let n = qn.chars().count();
-        if !(2..=32).contains(&n) {
+        if !is_valid_query_term(&qn) {
             return;
         }
         let qt = self.data.queries.entry(qn).or_default();
         qt.touch(now);
         qt.searches += 1.0;
+        self.dirty = true;
+    }
+
+    /// 记录匿名去重 DAU（仅存哈希截断值 `"t:<12hex>"` / `"w:<12hex>"`，保留最近 60 天）。
+    fn record_dau(&mut self, sid: &str, now: i64) {
+        let Some(tok) = anon_user_token(sid) else {
+            return;
+        };
+        let day = utc8_date(now);
+        let entry = self.data.dau.entry(day).or_default();
+        if entry.len() >= 20_000 {
+            return;
+        }
+        if let Err(pos) = entry.binary_search(&tok) {
+            entry.insert(pos, tok);
+            self.dirty = true;
+        }
+        while self.data.dau.len() > 60 {
+            if let Some(oldest) = self.data.dau.keys().next().cloned() {
+                self.data.dau.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 输出匿名 DAU / WAU / MAU 统计（UTC+8 自然日口径）。
+    pub fn dau_summary(&self, now: i64) -> serde_json::Value {
+        use std::collections::HashSet;
+        let today = utc8_date(now);
+        let today_set = self.data.dau.get(&today);
+        let dau_today = today_set.map(|v| v.len()).unwrap_or(0);
+        let dau_today_tg = today_set
+            .map(|v| v.iter().filter(|s| s.starts_with("t:")).count())
+            .unwrap_or(0);
+        let dau_today_web = dau_today.saturating_sub(dau_today_tg);
+
+        let cut_7 = utc8_date(now - 6 * 86_400);
+        let cut_30 = utc8_date(now - 29 * 86_400);
+        let mut wau: HashSet<&str> = HashSet::new();
+        let mut mau: HashSet<&str> = HashSet::new();
+        let mut wau_tg: HashSet<&str> = HashSet::new();
+        let mut wau_web: HashSet<&str> = HashSet::new();
+        for (d, users) in &self.data.dau {
+            if d.as_str() >= cut_30.as_str() && d.as_str() <= today.as_str() {
+                for u in users {
+                    mau.insert(u.as_str());
+                }
+            }
+            if d.as_str() >= cut_7.as_str() && d.as_str() <= today.as_str() {
+                for u in users {
+                    wau.insert(u.as_str());
+                    if u.starts_with("t:") {
+                        wau_tg.insert(u.as_str());
+                    } else {
+                        wau_web.insert(u.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut daily: Vec<serde_json::Value> = self
+            .data
+            .dau
+            .iter()
+            .rev()
+            .take(14)
+            .map(|(d, users)| {
+                let tg = users.iter().filter(|s| s.starts_with("t:")).count();
+                serde_json::json!({
+                    "date": d,
+                    "total": users.len(),
+                    "tg": tg,
+                    "web": users.len().saturating_sub(tg),
+                })
+            })
+            .collect();
+        daily.reverse();
+
+        serde_json::json!({
+            "timezone": "UTC+8",
+            "today": today,
+            "dau_today": dau_today,
+            "dau_today_tg": dau_today_tg,
+            "dau_today_web": dau_today_web,
+            "wau_7d": wau.len(),
+            "wau_7d_tg": wau_tg.len(),
+            "wau_7d_web": wau_web.len(),
+            "mau_30d": mau.len(),
+            "daily": daily,
+        })
+    }
+
+    /// 记录一次零命中查询（需求捕捉，供后续补充频道与别称表）。
+    pub fn record_zero_hit(&mut self, q: &str, now: i64) {
+        let qn = norm_q(q);
+        if !is_valid_query_term(&qn) {
+            return;
+        }
+        if self.data.zero_hits.len() > 500 && !self.data.zero_hits.contains_key(&qn) {
+            let mut items: Vec<(i64, String)> = self
+                .data
+                .zero_hits
+                .iter()
+                .map(|(k, (_, t))| (*t, k.clone()))
+                .collect();
+            items.sort_by_key(|(t, _)| *t);
+            for (_, k) in items.into_iter().take(50) {
+                self.data.zero_hits.remove(&k);
+            }
+        }
+        let e = self.data.zero_hits.entry(qn).or_insert((0.0, now));
+        if e.1 > 0 && now > e.1 {
+            e.0 *= decay_factor(e.1, now);
+        }
+        e.0 += 1.0;
+        e.1 = now;
         self.dirty = true;
     }
 
@@ -446,6 +601,365 @@ impl Behavior {
             .clamp(0.0, 1.0)
     }
 
+    /// 失效 PageRank 缓存（新点击写入后立刻调用）。
+    fn invalidate_pagerank(&self) {
+        let mut cache = self.pr.borrow_mut();
+        cache.computed_at = 0;
+        cache.global_doc.clear();
+        cache.global_chan.clear();
+        cache.nodes = 0;
+        cache.edges = 0;
+        cache.per_query.clear();
+    }
+
+    /// 构建三部图（Query ↔ Doc ↔ Channel）的衰减边表。
+    ///
+    /// 返回 `(nodes, adj, q_idx, d_idx, c_idx)`；节点索引：
+    /// - `0..nq`：Query
+    /// - `nq..nq+nd`：Doc (`channel|msg_id`)
+    /// - `nq+nd..nq+nd+nc`：Channel (`channel`)
+    fn build_graph(
+        &self,
+        now: i64,
+    ) -> (
+        Vec<String>,
+        Vec<Vec<(usize, f64)>>,
+        HashMap<String, usize>,
+        HashMap<String, usize>,
+        HashMap<String, usize>,
+    ) {
+        let mut q_idx: HashMap<String, usize> = HashMap::new();
+        let mut d_idx: HashMap<String, usize> = HashMap::new();
+        let mut c_idx: HashMap<String, usize> = HashMap::new();
+        let mut edges_raw: Vec<(String, String, f64)> = Vec::new();
+        let mut doc_best_chan: HashMap<String, (String, f64)> = HashMap::new();
+
+        for (qk, c) in &self.data.qdocs {
+            let dec = c.decayed(now);
+            if dec.clk <= 1e-6 {
+                continue;
+            }
+            // key 格式为 "{qn}|{cid}|{mid}"
+            let mut parts = qk.rsplitn(3, '|');
+            let Some(mid) = parts.next() else { continue };
+            let Some(cid) = parts.next() else { continue };
+            let Some(qn) = parts.next() else { continue };
+            if qn.is_empty() || cid.is_empty() || mid.is_empty() {
+                continue;
+            }
+            let dwell_s = (dec.dwell_ms / dec.clk / 1000.0).clamp(0.0, 120.0);
+            let w = dec.clk + PR_DWELL_ALPHA * (1.0 + dwell_s).ln();
+            let dk = format!("{cid}|{mid}");
+            let q_node = format!("q:{qn}");
+            let d_node = format!("d:{dk}");
+            let c_node = format!("c:{cid}");
+            q_idx.entry(qn.to_string()).or_insert(0);
+            d_idx.entry(dk.clone()).or_insert(0);
+            c_idx.entry(cid.to_string()).or_insert(0);
+            edges_raw.push((q_node, d_node.clone(), w));
+            let entry = doc_best_chan.entry(dk).or_insert((cid.to_string(), 0.0));
+            entry.1 += w;
+            let _ = c_node;
+        }
+
+        // 也吸收仅记录在 docs 里的全局点击（确保老数据/直接点击也进图）
+        for (dk, c) in &self.data.docs {
+            let dec = c.decayed(now);
+            if dec.clk <= 1e-6 {
+                continue;
+            }
+            let Some((cid, _)) = dk.split_once('|') else {
+                continue;
+            };
+            if !doc_best_chan.contains_key(dk) {
+                let dwell_s = (dec.dwell_ms / dec.clk / 1000.0).clamp(0.0, 120.0);
+                let w = dec.clk + PR_DWELL_ALPHA * (1.0 + dwell_s).ln();
+                d_idx.entry(dk.clone()).or_insert(0);
+                c_idx.entry(cid.to_string()).or_insert(0);
+                doc_best_chan.insert(dk.clone(), (cid.to_string(), w));
+            }
+        }
+
+        let mut nodes: Vec<String> = Vec::with_capacity(q_idx.len() + d_idx.len() + c_idx.len());
+        let mut q_keys: Vec<String> = q_idx.keys().cloned().collect();
+        q_keys.sort();
+        for (i, k) in q_keys.into_iter().enumerate() {
+            q_idx.insert(k.clone(), i);
+            nodes.push(format!("q:{k}"));
+        }
+        let d_base = nodes.len();
+        let mut d_keys: Vec<String> = d_idx.keys().cloned().collect();
+        d_keys.sort();
+        for (i, k) in d_keys.into_iter().enumerate() {
+            d_idx.insert(k.clone(), d_base + i);
+            nodes.push(format!("d:{k}"));
+        }
+        let c_base = nodes.len();
+        let mut c_keys: Vec<String> = c_idx.keys().cloned().collect();
+        c_keys.sort();
+        for (i, k) in c_keys.into_iter().enumerate() {
+            c_idx.insert(k.clone(), c_base + i);
+            nodes.push(format!("c:{k}"));
+        }
+
+        let n = nodes.len();
+        let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+
+        // Query ↔ Doc 双向边（共点可自然产生 Query→Doc→Query 语义传播）
+        for (qn, dn, w) in edges_raw {
+            let qi = q_idx[qn.strip_prefix("q:").unwrap()];
+            let di = d_idx[dn.strip_prefix("d:").unwrap()];
+            adj[qi].push((di, w));
+            adj[di].push((qi, w * 0.6));
+        }
+
+        // Doc ↔ Channel 双向权威传播边（sqrt 抑制超大频道通吃）
+        for (dk, (cid, w)) in doc_best_chan {
+            if let (Some(&di), Some(&ci)) = (d_idx.get(&dk), c_idx.get(&cid)) {
+                let cw = w.sqrt().max(0.1) * 0.5;
+                adj[di].push((ci, cw));
+                adj[ci].push((di, cw));
+            }
+        }
+
+        (nodes, adj, q_idx, d_idx, c_idx)
+    }
+
+    /// 稀疏幂迭代求解 PageRank。`seed` 为空时按节点活跃度先验 `prior` 加权传送（避免 1 次点击的孤立小岛反超高频权威频道）。
+    fn power_iterate(
+        adj: &[Vec<(usize, f64)>],
+        seed: Option<usize>,
+        prior: Option<&[f64]>,
+    ) -> Vec<f64> {
+        let n = adj.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let out_sum: Vec<f64> = adj
+            .iter()
+            .map(|es| es.iter().map(|(_, w)| *w).sum())
+            .collect();
+        let default_prior = 1.0 / n as f64;
+        let prior_sum: f64 = prior.map(|p| p.iter().sum()).unwrap_or(0.0);
+        let mut rank = vec![0.0; n];
+        match seed {
+            Some(s) if s < n => rank[s] = 1.0,
+            _ if prior_sum > 0.0 => {
+                let p = prior.unwrap();
+                for i in 0..n {
+                    rank[i] = p[i] / prior_sum;
+                }
+            }
+            _ => rank.fill(default_prior),
+        }
+        let mut next = vec![0.0; n];
+        for _ in 0..PR_ITERS {
+            next.fill(0.0);
+            let mut dangling = 0.0;
+            for u in 0..n {
+                let r = rank[u];
+                if r <= 0.0 {
+                    continue;
+                }
+                let s = out_sum[u];
+                if s <= 0.0 {
+                    dangling += r;
+                    continue;
+                }
+                let mass = PR_DAMPING * r / s;
+                for &(v, w) in &adj[u] {
+                    next[v] += mass * w;
+                }
+            }
+            let teleport = 1.0 - PR_DAMPING + PR_DAMPING * dangling;
+            match seed {
+                Some(s) if s < n => next[s] += teleport,
+                _ if prior_sum > 0.0 => {
+                    let p = prior.unwrap();
+                    for i in 0..n {
+                        next[i] += teleport * (p[i] / prior_sum);
+                    }
+                }
+                _ => {
+                    let share = teleport / n as f64;
+                    for x in &mut next {
+                        *x += share;
+                    }
+                }
+            }
+            std::mem::swap(&mut rank, &mut next);
+        }
+        rank
+    }
+
+    fn ensure_global_pr(&self, now: i64) {
+        {
+            let cache = self.pr.borrow();
+            if cache.computed_at > 0 && (now - cache.computed_at).abs() < 300 {
+                return;
+            }
+        }
+        let (_nodes, adj, _q_idx, d_idx, c_idx) = self.build_graph(now);
+        let n = adj.len();
+        let edges: usize = adj.iter().map(|v| v.len()).sum();
+        // 节点活跃度先验：按入边总权重的 log1p 分配全局随机游走传送概率
+        let prior: Vec<f64> = adj
+            .iter()
+            .map(|es| {
+                let s: f64 = es.iter().map(|(_, w)| *w).sum();
+                (1.0 + s).ln().max(0.05)
+            })
+            .collect();
+        let rank = Self::power_iterate(&adj, None, Some(&prior));
+
+        let mut gdoc: HashMap<String, f64> = HashMap::new();
+        let mut max_d = 0.0f64;
+        for (dk, &di) in &d_idx {
+            max_d = max_d.max(rank[di]);
+            gdoc.insert(dk.clone(), rank[di]);
+        }
+        if max_d > 0.0 {
+            for v in gdoc.values_mut() {
+                *v /= max_d;
+            }
+        }
+
+        let mut gchan: HashMap<String, f64> = HashMap::new();
+        let mut max_c = 0.0f64;
+        for (ck, &ci) in &c_idx {
+            max_c = max_c.max(rank[ci]);
+            gchan.insert(ck.clone(), rank[ci]);
+        }
+        if max_c > 0.0 {
+            for v in gchan.values_mut() {
+                *v /= max_c;
+            }
+        }
+
+        let mut cache = self.pr.borrow_mut();
+        cache.computed_at = now;
+        cache.global_doc = gdoc;
+        cache.global_chan = gchan;
+        cache.nodes = n;
+        cache.edges = edges;
+        cache.per_query.clear();
+    }
+
+    fn ensure_query_pr(&self, qn: &str, now: i64) {
+        self.ensure_global_pr(now);
+        if qn.is_empty() {
+            return;
+        }
+        if self.pr.borrow().per_query.contains_key(qn) {
+            return;
+        }
+        let (_nodes, adj, q_idx, d_idx, _c_idx) = self.build_graph(now);
+        let Some(&qi) = q_idx.get(qn) else {
+            let mut cache = self.pr.borrow_mut();
+            if cache.per_query.len() > 256 {
+                cache.per_query.clear();
+            }
+            cache.per_query.insert(qn.to_string(), (HashMap::new(), Vec::new()));
+            return;
+        };
+
+        let rank = Self::power_iterate(&adj, Some(qi), None);
+        let mut dscores: HashMap<String, f64> = HashMap::new();
+        let mut max_d = 0.0f64;
+        for (dk, &di) in &d_idx {
+            let r = rank[di];
+            if r > 1e-6 {
+                max_d = max_d.max(r);
+                dscores.insert(dk.clone(), r);
+            }
+        }
+        if max_d > 0.0 {
+            for v in dscores.values_mut() {
+                *v /= max_d;
+            }
+        }
+
+        // 通过共点游走质量挖掘相关查询（Query → Doc → Query）
+        let mut related: Vec<(f64, String)> = q_idx
+            .iter()
+            .filter(|(other, &idx)| other.as_str() != qn && rank[idx] > 1e-4)
+            .map(|(other, &idx)| (rank[idx], other.clone()))
+            .collect();
+        related.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let related_queries: Vec<String> = related.into_iter().take(8).map(|(_, s)| s).collect();
+
+        let mut cache = self.pr.borrow_mut();
+        if cache.per_query.len() > 256 {
+            cache.per_query.clear();
+        }
+        cache
+            .per_query
+            .insert(qn.to_string(), (dscores, related_queries));
+    }
+
+    /// 文档个性化 PageRank 分数 ∈ [0, 1]（同查询游走 70% + 全局 Doc 20% + 全局 Channel 10%）。
+    pub fn pagerank_score(&self, q: &str, cid: &str, mid: i64, now: i64) -> f64 {
+        let qn = norm_q(q);
+        self.ensure_query_pr(&qn, now);
+        let dk = doc_key(cid, mid);
+        let cache = self.pr.borrow();
+        let gdoc = cache.global_doc.get(&dk).copied().unwrap_or(0.0);
+        let gchan = cache.global_chan.get(cid).copied().unwrap_or(0.0);
+        let qdoc = cache
+            .per_query
+            .get(&qn)
+            .and_then(|(m, _)| m.get(&dk).copied())
+            .unwrap_or(0.0);
+        if qdoc > 0.0 {
+            (0.70 * qdoc + 0.20 * gdoc + 0.10 * gchan).clamp(0.0, 1.0)
+        } else {
+            (0.65 * gdoc + 0.35 * gchan).clamp(0.0, 1.0)
+        }
+    }
+
+    /// 共点 PageRank 发现的相关查询词。
+    pub fn related_queries(&self, q: &str, limit: usize, now: i64) -> Vec<String> {
+        let qn = norm_q(q);
+        self.ensure_query_pr(&qn, now);
+        self.pr
+            .borrow()
+            .per_query
+            .get(&qn)
+            .map(|(_, v)| v.iter().take(limit.clamp(1, 12)).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 返回衰减后的点击次数（同查询优先，附带全局口碑 0.25 权重用于排序）。
+    pub fn clicks(&self, q: &str, cid: &str, mid: i64, now: i64) -> f64 {
+        let qn = norm_q(q);
+        let qd = self
+            .data
+            .qdocs
+            .get(&qdoc_key(&qn, cid, mid))
+            .map(|c| c.decayed(now).clk)
+            .unwrap_or(0.0);
+        let d = self
+            .data
+            .docs
+            .get(&doc_key(cid, mid))
+            .map(|c| c.decayed(now).clk)
+            .unwrap_or(0.0);
+        if qd > 0.0 {
+            qd + 0.25 * (d - qd).max(0.0)
+        } else {
+            d * 0.25
+        }
+    }
+
+    /// 当前全库总衰减点击数（用于动态调整排序选项）。
+    pub fn total_clicks(&self, now: i64) -> f64 {
+        self.data.docs.values().map(|c| c.decayed(now).clk).sum()
+    }
+
     /// 热门搜索词：按近 30 天衰减后的搜索次数排序。
     pub fn suggest(&self, limit: usize, now: i64) -> Vec<String> {
         let mut v: Vec<(f64, String)> = self
@@ -453,7 +967,7 @@ impl Behavior {
             .queries
             .iter()
             .map(|(q, c)| (c.decayed(now).searches, q.clone()))
-            .filter(|(s, q)| *s > 0.0 && q.chars().count() >= 2 && q.chars().count() <= 16)
+            .filter(|(s, q)| *s > 0.0 && q.chars().count() <= 16 && is_valid_query_term(q))
             .collect();
         v.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
@@ -526,6 +1040,45 @@ impl Behavior {
             })
             .collect();
 
+        self.ensure_global_pr(now);
+        let (pr_nodes, pr_edges, pr_top) = {
+            let cache = self.pr.borrow();
+            let mut v: Vec<(f64, String)> = cache
+                .global_doc
+                .iter()
+                .map(|(k, &s)| (s, k.clone()))
+                .collect();
+            v.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let top: Vec<serde_json::Value> = v
+                .into_iter()
+                .take(10)
+                .map(|(s, doc)| serde_json::json!({"doc": doc, "pagerank": round3(s)}))
+                .collect();
+            (cache.nodes, cache.edges, top)
+        };
+
+        let mut zero_hits: Vec<(f64, String)> = self
+            .data
+            .zero_hits
+            .iter()
+            .map(|(q, (cnt, ts))| (cnt * decay_factor(*ts, now), q.clone()))
+            .filter(|(c, _)| *c > 0.05)
+            .collect();
+        zero_hits.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let zero_hit_queries: Vec<serde_json::Value> = zero_hits
+            .into_iter()
+            .take(20)
+            .map(|(c, q)| serde_json::json!({"q": q, "count": round1(c)}))
+            .collect();
+
         serde_json::json!({
             "impressions": round1(imp),
             "clicks": round1(clk),
@@ -537,8 +1090,18 @@ impl Behavior {
             "avg_stay_ms": round1(if stays > 0.0 { stay_ms / stays } else { 0.0 }),
             "top_queries": top_queries,
             "top_clicked": top_clicked,
+            "zero_hit_queries": zero_hit_queries,
             "half_life_days": HALF_LIFE_DAYS,
             "weight": BEHAVIOR_WEIGHT,
+            "pagerank_weight": PAGERANK_WEIGHT,
+            "dau": self.dau_summary(now),
+            "pagerank": {
+                "damping": PR_DAMPING,
+                "iterations": PR_ITERS,
+                "nodes": pr_nodes,
+                "edges": pr_edges,
+                "top_docs": pr_top,
+            },
         })
     }
 }
@@ -548,6 +1111,60 @@ fn norm_q(q: &str) -> String {
         .chars()
         .take(64)
         .collect()
+}
+
+/// 通用查询词有效性过滤：拒绝斜杠命令（如 `/help`）、纯数字/纯符号与超长/过短噪音。
+fn is_valid_query_term(qn: &str) -> bool {
+    let n = qn.chars().count();
+    if !(2..=32).contains(&n) {
+        return false;
+    }
+    if qn.starts_with('/') {
+        return false;
+    }
+    qn.chars().any(|c| c.is_ascii_alphabetic() || ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// 将 `sid` 单向哈希为 `"t:<12hex>"`（TG Bot）或 `"w:<12hex>"`（Web），不落盘明文 ID。
+fn anon_user_token(sid: &str) -> Option<String> {
+    let s = sid.trim();
+    if s.is_empty() || s.len() > 128 {
+        return None;
+    }
+    let (prefix, raw) = if let Some(rest) = s.strip_prefix("tg:") {
+        if rest.is_empty() {
+            return None;
+        }
+        ("t", rest)
+    } else {
+        ("w", s)
+    };
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in b"tgsearch-dau-v1\0"
+        .iter()
+        .chain(prefix.as_bytes())
+        .chain(raw.as_bytes())
+    {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(format!("{prefix}:{h:012x}"))
+}
+
+/// 将 Unix 秒转为 UTC+8 日期字符串 `YYYY-MM-DD`。
+fn utc8_date(ts: i64) -> String {
+    let days = (ts + 8 * 3600).div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn doc_key(cid: &str, mid: i64) -> String {
@@ -736,5 +1353,66 @@ mod tests {
         let now = 1_700_000_000;
         b.record_click("游戏", "s1", "-1001", 42, 0, 10_000_000, now);
         assert_eq!(b.data.docs["-1001|42"].dwell_ms, MAX_DWELL_MS);
+    }
+
+    #[test]
+    fn pagerank_boosts_clicked_doc_and_invalidates_cache() {
+        let mut b = Behavior::default();
+        let now = 1_700_000_000;
+        assert_eq!(b.pagerank_score("十二神器", "-1001", 1, now), 0.0);
+        // 点击文档 1 多次
+        for i in 0..4 {
+            b.record_click("十二神器", &format!("u{i}"), "-1001", 1, 0, 12_000, now + i);
+        }
+        // 点击文档 2 一一次
+        b.record_click("十二神器", "u9", "-1002", 2, 1, 2_000, now + 10);
+        let p1 = b.pagerank_score("十二神器", "-1001", 1, now + 20);
+        let p2 = b.pagerank_score("十二神器", "-1002", 2, now + 20);
+        assert!(p1 > p2, "高频点击文档 PageRank 应更高: {p1} vs {p2}");
+
+        // 反超测试：连续点击文档 2 后缓存应立即失效并完成反超
+        for i in 0..10 {
+            b.record_click("十二神器", &format!("x{i}"), "-1002", 2, 1, 20_000, now + 30 + i);
+        }
+        let p1_after = b.pagerank_score("十二神器", "-1001", 1, now + 50);
+        let p2_after = b.pagerank_score("十二神器", "-1002", 2, now + 50);
+        assert!(p2_after > p1_after, "新增点击后缓存应失效并反超: {p2_after} vs {p1_after}");
+    }
+
+    #[test]
+    fn pagerank_propagates_channel_authority_and_coclick_queries() {
+        let mut b = Behavior::default();
+        let now = 1_700_000_000;
+        // 查询 A 与 查询 B 共同点击了文档 (-1001, 100)
+        for i in 0..5 {
+            b.record_click("十二神器", &format!("a{i}"), "-1001", 100, 0, 15_000, now + i);
+            b.record_click("终之空", &format!("b{i}"), "-1001", 100, 0, 15_000, now + i);
+        }
+        // 文档 (-1001, 200) 仅被轻点，但与权威文档同频道；(-1009, 300) 在无关频道
+        b.record_click("其它词", "c1", "-1009", 300, 0, 5_000, now + 10);
+        let related = b.related_queries("十二神器", 5, now + 20);
+        assert!(related.contains(&"终之空".to_string()), "共点图应挖掘出相关查询: {related:?}");
+
+        // 对比两个冷启动（均未直接点击）的文档：权威频道 (-1001) 传播分应高于低活跃频道 (-1009)
+        let same_chan_pr = b.pagerank_score("新词", "-1001", 200, now + 20);
+        let other_chan_pr = b.pagerank_score("新词", "-1009", 999, now + 20);
+        assert!(
+            same_chan_pr > other_chan_pr,
+            "权威频道下的冷启动文档应获得更高渠道传播分: {same_chan_pr} vs {other_chan_pr}"
+        );
+    }
+
+    #[test]
+    fn clicks_and_summary_expose_pagerank() {
+        let mut b = Behavior::default();
+        let now = 1_700_000_000;
+        b.record_click("妹调", "s1", "-1001", 7, 0, 10_000, now);
+        b.record_click("妹调", "s2", "-1001", 7, 0, 10_000, now + 1);
+        assert!((b.clicks("妹调", "-1001", 7, now + 2) - 2.0).abs() < 0.01);
+        assert!(b.total_clicks(now + 2) > 1.9);
+        let s = b.summary(now + 2);
+        assert!(s["pagerank"]["nodes"].as_u64().unwrap_or(0) >= 3);
+        assert!(s["pagerank"]["edges"].as_u64().unwrap_or(0) >= 2);
+        assert!(!s["pagerank"]["top_docs"].as_array().unwrap().is_empty());
     }
 }
