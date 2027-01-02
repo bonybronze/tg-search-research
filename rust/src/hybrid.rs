@@ -374,6 +374,35 @@ impl Hybrid {
                     }
                 }
             }
+            // 对 5..=16 字纯汉字长标题，额外在 Bangumi 目录标题里做编辑距离 <= 2 模糊匹配
+            // （如 `勇士大战魔王娘` -> `勇者大战魔物娘`）。
+            let qlen = key.chars().count();
+            if qlen >= 5
+                && qlen <= 16
+                && key.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                && !self.titles.is_empty()
+            {
+                let q_chars: Vec<char> = key.chars().collect();
+                let max_d = if qlen >= 6 { 2 } else { 1 };
+                let mut best: Vec<(usize, String)> = Vec::new();
+                for tkey in self.titles.keys() {
+                    let tlen = tkey.chars().count();
+                    if tlen.abs_diff(qlen) > 1
+                        || !tkey.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                    {
+                        continue;
+                    }
+                    let d = levenshtein(&q_chars, tkey);
+                    if d > 0 && d <= max_d {
+                        best.push((d, tkey.clone()));
+                    }
+                }
+                best.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, tkey) in best.into_iter().take(2) {
+                    add(&tkey, "fuzzy", 0.78, None, false);
+                    seeds.push(tkey);
+                }
+            }
         }
         for subject in self
             .topic(query)

@@ -615,6 +615,43 @@ fn is_adult_category(cat: &str) -> bool {
     cat == "adult" || cat.ends_with("_adult")
 }
 
+/// 通用查询入口清洗：剥离前导 `#`/`@`/`＃`/`＠` 标签符，以及紧贴正文的 `+类型` 前缀（如 `+游戏xxx`）。
+fn strip_query_prefixes<'a>(q: &'a str, cat: &'a str) -> (&'a str, &'a str) {
+    let mut s = q.trim();
+    while let Some(rest) = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix('@'))
+        .or_else(|| s.strip_prefix('＃'))
+        .or_else(|| s.strip_prefix('＠'))
+    {
+        s = rest.trim_start();
+    }
+    let mut out_cat = cat;
+    if let Some(rest) = s.strip_prefix('+') {
+        const PREFIX_CATS: [(&str, &str); 6] = [
+            ("游戏", "game"),
+            ("软件", "software"),
+            ("视频", "video"),
+            ("图片", "image"),
+            ("音乐", "music"),
+            ("电子书", "ebook"),
+        ];
+        for (pfx, mapped) in PREFIX_CATS {
+            if let Some(tail) = rest.strip_prefix(pfx) {
+                let t = tail.trim_start();
+                if t.chars().count() >= 2 {
+                    s = t;
+                    if out_cat.is_empty() {
+                        out_cat = mapped;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    (s, out_cat)
+}
+
 fn search_body(
     engine: &Engine,
     q: &str,
@@ -631,6 +668,7 @@ fn search_body(
         safe,
         sort,
     } = filters;
+    let (q, cat) = strip_query_prefixes(q, cat);
     let sort_mode = normalize_sort(sort);
     let kind_want = facets::normalize_kind(kind);
     let topic_want = facets::normalize_topic(topic);
