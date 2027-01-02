@@ -744,6 +744,35 @@ impl Search {
             .map_err(|e| format!("频道响应解析失败: {e}"))
     }
 
+    /// 热门搜索建议（`/api/suggest`）。失败时返回静态兜底，不影响交互。
+    fn suggest(&self, limit: usize) -> Vec<String> {
+        let url = format!("{}/api/suggest?limit={}", self.base, limit.clamp(1, 12));
+        if let Ok(r) = self.agent.get(&url).call() {
+            if let Ok(v) = r.into_json::<Value>() {
+                let items: Vec<String> = v["queries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty() && !s.starts_with('/') && format!("s|{s}").len() <= 64)
+                    .map(|s| s.to_string())
+                    .take(limit)
+                    .collect();
+                if !items.is_empty() {
+                    return items;
+                }
+            }
+        }
+        vec![
+            "王者荣耀".into(),
+            "blender".into(),
+            "三体".into(),
+            "电影".into(),
+            "虚拟终点".into(),
+            "明日方舟".into(),
+        ]
+    }
+
     /// 匿名行为上报（曝光等）。失败静默：埋点不能影响搜索。
     fn event(&self, body: Value) {
         let _ = self
@@ -1509,7 +1538,10 @@ impl Bot {
         let uid = m.from.as_ref().map(|u| u.id).unwrap_or(0);
         let (cmd, arg) = split_command(trimmed);
         match cmd {
-            Some("start") | Some("help") => self.reply(m.chat.id, &self.help_text(), None),
+            Some("start") | Some("help") => {
+                let kb = self.quick_home_keyboard();
+                self.reply(m.chat.id, &self.help_text(), Some(kb))
+            }
             Some("stats") => {
                 let t = self.stats_text();
                 self.reply(m.chat.id, &t, None)
@@ -1731,6 +1763,19 @@ impl Bot {
             }
             return Ok(());
         }
+        // `s|<query>`：热词快捷搜索按钮（免输斜杠命令，一点直搜）
+        if kind == "s" {
+            let query = rest.trim();
+            if query.is_empty() {
+                let _ = self.tg.answer_callback(&cb.id, "这个按钮过期了");
+                return Ok(());
+            }
+            let _ = self.tg.answer_callback(&cb.id, "");
+            if let Some(msg) = cb.message {
+                return self.search_and_send(msg.chat.id, query, 0, &Facets::default(), uid_cb);
+            }
+            return Ok(());
+        }
         // `h|page|cat`：热门翻页，没有查询词（cat 可能为空）
         if kind == "h" {
             let (p, cat) = rest.split_once('|').unwrap_or((rest, ""));
@@ -1781,6 +1826,30 @@ impl Bot {
             &facets,
             if msg_uid != 0 { msg_uid } else { uid },
         )
+    }
+
+    /// 首页/零命中快捷按钮：2 行热词（`s|<q>`）+ 1 行行业分类（`h|0|<cat>`），免记斜杠命令。
+    fn quick_home_keyboard(&self) -> Value {
+        let sugs = self.search.suggest(6);
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        for chunk in sugs.chunks(3) {
+            rows.push(
+                chunk
+                    .iter()
+                    .map(|q| {
+                        let label: String = q.chars().take(10).collect();
+                        json!({"text": format!("🔥 {label}"), "callback_data": format!("s|{q}")})
+                    })
+                    .collect(),
+            );
+        }
+        rows.push(vec![
+            json!({"text": "🎮 游戏", "callback_data": "h|0|game"}),
+            json!({"text": "🧩 软件", "callback_data": "h|0|software"}),
+            json!({"text": "🎬 视频", "callback_data": "h|0|video"}),
+            json!({"text": "📚 电子书", "callback_data": "h|0|ebook"}),
+        ]);
+        json!({ "inline_keyboard": rows })
     }
 
     // ---- 发送 ----
@@ -1982,8 +2051,12 @@ impl Bot {
                 }
                 text.push_str(&format!("\n\n当前筛选：{}", f.join(" · ")));
             }
-            // 零结果也保留筛选按钮，方便直接切到别的组合或一键清除
-            let kb = page_keyboard(query, 0, 0, page_size, facets);
+            // 零结果时：无筛选直接给「热词/行业」一键按钮，有筛选保留清除/切换按钮
+            let kb = if facets.is_empty() {
+                self.quick_home_keyboard()
+            } else {
+                page_keyboard(query, 0, 0, page_size, facets)
+            };
             return self.send_or_edit(chat_id, edit_msg, &text, kb);
         }
 
