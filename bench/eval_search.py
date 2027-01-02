@@ -36,6 +36,8 @@ CASES = [
     ("typo", "死官", True),
     ("typo", "勇士大战魔王娘", True),
     ("prefix_typo", "+游戏勇士大战魔王娘", True),
+    ("creator_fuzzy", "sunny777", True),
+    ("code_norm", "fc2-5008686", True),
     ("fallback_cold", "自然之需", True),
     ("fallback_cold", "blender 王者模型", True),
 ]

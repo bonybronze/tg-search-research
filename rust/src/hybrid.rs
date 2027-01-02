@@ -104,6 +104,7 @@ impl Post {
 pub struct Hybrid {
     aliases: HashMap<String, Vec<String>>,
     pinyin: HashMap<String, Vec<String>>,
+    vocab: Vec<String>,
     graph: Graph,
     title_pairs: HashMap<String, Option<(String, bool)>>,
     topics: HashMap<String, Vec<i64>>,
@@ -211,6 +212,10 @@ impl Hybrid {
         if !pinyin.is_empty() {
             eprintln!("tgsearch: 已加载拼音索引 {} 键", pinyin.len());
         }
+        let vocab: Vec<String> = load(&root.join("corpus_vocab.json"));
+        if !vocab.is_empty() {
+            eprintln!("tgsearch: 已加载语料专名词表 {} 词", vocab.len());
+        }
         Self {
             title_pairs,
             topics: catalog.topics,
@@ -219,13 +224,14 @@ impl Hybrid {
             graph,
             aliases,
             pinyin,
+            vocab,
             posts,
         }
     }
 
     pub fn status(&self) -> serde_json::Value {
         serde_json::json!({"model": self.graph.model, "e5_keys": self.graph.neighbors.len(),
-            "alias_keys":self.aliases.len(), "pinyin_keys": self.pinyin.len(), "public_posts":self.posts.len(),
+            "alias_keys":self.aliases.len(), "pinyin_keys": self.pinyin.len(), "vocab_keys": self.vocab.len(), "public_posts":self.posts.len(),
             "catalog_subjects": self.subjects.len(), "catalog_title_keys": self.title_pairs.len(), "catalog_topics": self.topics.len(),
             "public_feeds": self.posts.iter().map(|p| &p.username).collect::<HashSet<_>>().len()})
     }
@@ -306,6 +312,10 @@ impl Hybrid {
             }
         };
         add(query, "exact", 1.0, None, false);
+        // 通用番号 / 编号格式归一化（如 fc2-5008686 <-> fc2 5008686 <-> fc25008686）
+        for v in expand_code_variants(query) {
+            add(&v, "alias", 0.92, None, false);
+        }
         let key = normalize(query);
         let mut seeds = vec![query.trim().to_lowercase()];
         let mut exact_alias_hit = false;
@@ -401,6 +411,35 @@ impl Hybrid {
                 for (_, tkey) in best.into_iter().take(2) {
                     add(&tkey, "fuzzy", 0.78, None, false);
                     seeds.push(tkey);
+                }
+            }
+            // 非 ACG 博主名 / 频道名 / 标签 / 专名通用模糊容错（来自语料自建词表 corpus_vocab.json）
+            if !self.vocab.is_empty() && (4..=24).contains(&qlen) {
+                let q_low = query.trim().to_lowercase();
+                let q_chars: Vec<char> = q_low.chars().collect();
+                let max_d = if qlen >= 7 { 2 } else { 1 };
+                let mut best: Vec<(usize, &String)> = Vec::new();
+                for vk in &self.vocab {
+                    let vlen = vk.chars().count();
+                    if vlen.abs_diff(qlen) > max_d || vk == &q_low {
+                        continue;
+                    }
+                    // 对 ASCII/数字混合名，要求首字符或核心前缀相近，避免跨词误撞
+                    if q_low.is_ascii()
+                        && vk.is_ascii()
+                        && vk.as_bytes().first() != q_low.as_bytes().first()
+                    {
+                        continue;
+                    }
+                    let d = levenshtein(&q_chars, vk);
+                    if d > 0 && d <= max_d {
+                        best.push((d, vk));
+                    }
+                }
+                best.sort_by_key(|(d, vk)| (*d, vk.as_str()));
+                for (_, vk) in best.into_iter().take(2) {
+                    add(vk, "fuzzy", 0.74, None, false);
+                    seeds.push(vk.clone());
                 }
             }
         }
@@ -623,6 +662,49 @@ pub fn fingerprint(text: &str, file: &str, size: Option<i64>) -> String {
 }
 
 /// Compact char-level Levenshtein distance for typo fallback on small alias tables.
+/// 通用番号 / 编号格式归一化：`fc2-5008686` <-> `fc2 5008686` <-> `fc25008686`（无硬编码词表）。
+fn expand_code_variants(query: &str) -> Vec<String> {
+    let raw = query.trim().to_lowercase();
+    let bytes = raw.as_bytes();
+    if !(5..=16).contains(&bytes.len()) || !bytes.is_ascii() {
+        return Vec::new();
+    }
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if !(2..=8).contains(&i) {
+        return Vec::new();
+    }
+    // 允许前缀自带 1-2 位数字（如 fc2）
+    let mut j = i;
+    while j < bytes.len() && j - i < 2 && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    let sep_start = j;
+    let has_sep = sep_start < bytes.len() && matches!(bytes[sep_start], b'-' | b'_' | b' ');
+    let (prefix, digits) = if has_sep {
+        (&raw[..sep_start], &raw[sep_start + 1..])
+    } else {
+        // 无分隔符时：纯字母前缀 + 尾部连续数字（如 abp123 / ssni456）
+        (&raw[..i], &raw[i..])
+    };
+    if digits.len() < 3 || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(3);
+    for cand in [
+        format!("{prefix}-{digits}"),
+        format!("{prefix} {digits}"),
+        format!("{prefix}{digits}"),
+    ] {
+        if cand != raw && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 fn levenshtein(a: &[char], b_str: &str) -> usize {
     let b: Vec<char> = b_str.chars().collect();
     if a.is_empty() {

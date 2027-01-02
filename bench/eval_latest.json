@@ -1,18 +1,18 @@
 {
-  "timestamp": "2027-01-02T11:53:05+08:00",
+  "timestamp": "2027-01-02T12:38:28+08:00",
   "base": "http://127.0.0.1:8080",
-  "cases": 26,
+  "cases": 28,
   "hit_rate": 1.0,
-  "local_hit_rate": 0.962,
+  "local_hit_rate": 0.964,
   "zero_hit_rate": 0.0,
-  "p50_ms": 55.7,
-  "p95_ms": 120.9,
+  "p50_ms": 73.0,
+  "p95_ms": 514.8,
   "results": [
     {
       "group": "exact_cjk",
       "query": "三体",
       "total": 19,
-      "ms": 36.5,
+      "ms": 33.6,
       "sources": [
         "indexed"
       ],
@@ -22,7 +22,7 @@
       "group": "exact_cjk",
       "query": "王者荣耀",
       "total": 206,
-      "ms": 26.2,
+      "ms": 23.9,
       "sources": [
         "indexed"
       ],
@@ -32,7 +32,7 @@
       "group": "exact_cjk",
       "query": "电影",
       "total": 711,
-      "ms": 73.3,
+      "ms": 71.1,
       "sources": [
         "indexed"
       ],
@@ -42,7 +42,7 @@
       "group": "exact_cjk",
       "query": "明日方舟",
       "total": 201,
-      "ms": 70.8,
+      "ms": 70.3,
       "sources": [
         "indexed"
       ],
@@ -52,7 +52,7 @@
       "group": "exact_cjk",
       "query": "碧蓝档案",
       "total": 221,
-      "ms": 63.2,
+      "ms": 398.8,
       "sources": [
         "indexed"
       ],
@@ -62,7 +62,7 @@
       "group": "exact_en",
       "query": "blender",
       "total": 114,
-      "ms": 59.6,
+      "ms": 74.9,
       "sources": [
         "indexed"
       ],
@@ -71,8 +71,8 @@
     {
       "group": "exact_en",
       "query": "python",
-      "total": 123,
-      "ms": 51.7,
+      "total": 144,
+      "ms": 1013.3,
       "sources": [
         "indexed"
       ],
@@ -82,7 +82,7 @@
       "group": "exact_en",
       "query": "euphoria",
       "total": 30,
-      "ms": 68.4,
+      "ms": 91.8,
       "sources": [
         "indexed"
       ],
@@ -92,7 +92,7 @@
       "group": "mixed",
       "query": "blender 3d",
       "total": 20,
-      "ms": 61.7,
+      "ms": 79.1,
       "sources": [
         "indexed"
       ],
@@ -102,7 +102,7 @@
       "group": "mixed",
       "query": "王者荣耀 3D 模型",
       "total": 6,
-      "ms": 23.1,
+      "ms": 29.2,
       "sources": [
         "indexed"
       ],
@@ -112,7 +112,7 @@
       "group": "alias",
       "query": "虚拟终点",
       "total": 26,
-      "ms": 28.7,
+      "ms": 34.6,
       "sources": [
         "indexed"
       ],
@@ -122,7 +122,7 @@
       "group": "alias",
       "query": "十二神器",
       "total": 8,
-      "ms": 87.4,
+      "ms": 89.8,
       "sources": [
         "indexed",
         "public"
@@ -133,7 +133,7 @@
       "group": "alias",
       "query": "死馆",
       "total": 4,
-      "ms": 31.3,
+      "ms": 41.0,
       "sources": [
         "indexed"
       ],
@@ -143,7 +143,7 @@
       "group": "pinyin",
       "query": "meiju",
       "total": 51,
-      "ms": 48.7,
+      "ms": 46.3,
       "sources": [
         "indexed"
       ],
@@ -153,7 +153,7 @@
       "group": "pinyin",
       "query": "wangzherongyao",
       "total": 26,
-      "ms": 78.7,
+      "ms": 78.0,
       "sources": [
         "indexed"
       ],
@@ -163,7 +163,7 @@
       "group": "pinyin",
       "query": "santi",
       "total": 20,
-      "ms": 49.6,
+      "ms": 53.6,
       "sources": [
         "indexed"
       ],
@@ -173,7 +173,7 @@
       "group": "pinyin",
       "query": "mingrifangzhou",
       "total": 25,
-      "ms": 68.9,
+      "ms": 84.8,
       "sources": [
         "indexed"
       ],
@@ -183,7 +183,7 @@
       "group": "pinyin",
       "query": "xunizhongdian",
       "total": 26,
-      "ms": 69.4,
+      "ms": 89.7,
       "sources": [
         "indexed"
       ],
@@ -193,7 +193,7 @@
       "group": "pinyin_fuzzy",
       "query": "laoyouj",
       "total": 3,
-      "ms": 37.8,
+      "ms": 467.9,
       "sources": [
         "indexed",
         "public"
@@ -204,7 +204,7 @@
       "group": "semantic_e5",
       "query": "minecraft survival mod",
       "total": 3,
-      "ms": 120.9,
+      "ms": 200.6,
       "sources": [
         "semantic"
       ],
@@ -214,7 +214,7 @@
       "group": "typo",
       "query": "eurphoria",
       "total": 26,
-      "ms": 95.6,
+      "ms": 96.0,
       "sources": [
         "indexed"
       ],
@@ -224,7 +224,7 @@
       "group": "typo",
       "query": "死官",
       "total": 20,
-      "ms": 20.0,
+      "ms": 20.9,
       "sources": [
         "indexed"
       ],
@@ -234,7 +234,7 @@
       "group": "typo",
       "query": "勇士大战魔王娘",
       "total": 8,
-      "ms": 46.2,
+      "ms": 56.4,
       "sources": [
         "indexed"
       ],
@@ -244,9 +244,29 @@
       "group": "prefix_typo",
       "query": "+游戏勇士大战魔王娘",
       "total": 3,
-      "ms": 30.8,
+      "ms": 32.7,
       "sources": [
         "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "creator_fuzzy",
+      "query": "sunny777",
+      "total": 10,
+      "ms": 54.7,
+      "sources": [
+        "indexed"
+      ],
+      "ok": true
+    },
+    {
+      "group": "code_norm",
+      "query": "fc2-5008686",
+      "total": 5,
+      "ms": 84.2,
+      "sources": [
+        "semantic"
       ],
       "ok": true
     },
@@ -254,7 +274,7 @@
       "group": "fallback_cold",
       "query": "自然之需",
       "total": 5,
-      "ms": 430.9,
+      "ms": 514.8,
       "sources": [
         "web"
       ],
@@ -264,7 +284,7 @@
       "group": "fallback_cold",
       "query": "blender 王者模型",
       "total": 5,
-      "ms": 49.3,
+      "ms": 59.9,
       "sources": [
         "semantic"
       ],
