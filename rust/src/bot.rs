@@ -1591,7 +1591,12 @@ impl Bot {
                 let q = trimmed.replace(&at, " ");
                 let q = q.trim();
                 if q.is_empty() {
-                    return Ok(());
+                    let kb = self.quick_home_keyboard();
+                    return self.reply(
+                        m.chat.id,
+                        "直接发送关键词就能搜，也可以点下方热词或分类：",
+                        Some(kb),
+                    );
                 }
                 if q.chars().count() > 64 {
                     return self.reply(m.chat.id, "关键词太长（上限 64 字）", None);
